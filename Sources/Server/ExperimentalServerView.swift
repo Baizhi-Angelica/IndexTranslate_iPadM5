@@ -1,0 +1,583 @@
+//
+//  ExperimentalServerView.swift
+//  ITXTranslate
+//
+//  ⓘ →「实验功能」二级页面：
+//  1. 局域网 llama.cpp HTTP 服务（Responses API / Chat Completions / 任意 GGUF / Low Think）
+//  2. iPad Tandem OLED 防烧屏纯黑挂机控制
+//  3. 长程任务与锁屏可实现性探测（热状态 / 剩余 Jetsam 内存 / 锁屏心跳探针）
+//
+
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+struct ExperimentalServerView: View {
+
+    @ObservedObject var model: AppModel
+    @ObservedObject var server: LANServerManager
+    @ObservedObject var diagnostics: LongRunDiagnostics
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var showFileImporter: Bool = false
+    @State private var copiedTag: String = ""
+
+    private let contextChoices: [Int32] = [2048, 4096, 8192]
+    private let maxOutChoices: [Int32] = [512, 1024, 2048, 4096]
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                serverControlCard
+                modelSelectionCard
+                lockScreenAndBurnInCard
+                longRunProbeCard
+                if !server.recentLogs.isEmpty {
+                    serverLogCard
+                }
+            }
+            .padding(20)
+        }
+        .navigationTitle("实验功能")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            model.refreshModels()
+            server.refreshLANIP()
+            server.syncDefaultModelIfNeeded(availableModels: model.models,
+                                            currentTranslatorModel: model.currentModelName)
+            diagnostics.refreshHardwareTelemetry()
+        }
+        .fileImporter(isPresented: $showFileImporter,
+                      allowedContentTypes: [UTType.data],
+                      allowsMultipleSelection: false) { result in
+            switch result {
+            case .success(let urls):
+                if let url = urls.first {
+                    model.importModelForServer(url: url)
+                }
+            case .failure(let error):
+                server.errorMessage = "导入模型失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - 1. 局域网 LLM 服务
+
+    private var serverControlCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(server.isRunning ? Color.green : (server.isStarting ? Color.orange : Color.secondary.opacity(0.5)))
+                    .frame(width: 9, height: 9)
+                Text("局域网 llama.cpp 服务")
+                    .font(.system(size: 17, weight: .semibold))
+                Spacer()
+                if server.isRunning {
+                    Text(server.activeBackendLabel)
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.green.opacity(colorScheme == .dark ? 0.25 : 0.14)))
+                        .foregroundStyle(Color.green)
+                }
+            }
+
+            Text("开启后同一 Wi-Fi 下的电脑、手机或脚本可直接调用 OpenAI Responses API（/v1/responses）与 Chat Completions（/v1/chat/completions）。")
+                .font(.system(size: 13))
+                .foregroundStyle(Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !server.errorMessage.isEmpty {
+                Text(server.errorMessage)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    if server.isRunning {
+                        server.stopServer()
+                    } else {
+                        Task { @MainActor in
+                            await server.startServer()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if server.isStarting {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(Color.white)
+                        } else {
+                            Image(systemName: server.isRunning ? "stop.fill" : "play.fill")
+                        }
+                        Text(server.isStarting ? "启动中…" : (server.isRunning ? "停止局域网服务" : "启动局域网服务"))
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(server.isRunning ? Color.red : Color.accentColor))
+                    .foregroundStyle(Color.white)
+                }
+                .buttonStyle(.plain)
+                .disabled(server.isStarting || model.isListening || model.isDownloading)
+            }
+
+            if server.isRunning {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("接口地址")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.secondary)
+                        Spacer()
+                        Button {
+                            copyWithFeedback(server.baseURLString, tag: "url")
+                        } label: {
+                            Label(copiedTag == "url" ? "已复制" : "复制地址",
+                                  systemImage: copiedTag == "url" ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
+                    }
+
+                    Text(server.baseURLString)
+                        .font(.system(size: 14, weight: .medium, design: .monospaced))
+                        .textSelection(.enabled)
+
+                    Text("端点：POST /v1/responses · POST /v1/chat/completions · GET /v1/models · GET /health")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 14) {
+                        Text("累计请求：\(server.totalRequests)")
+                        Text("进行中：\(server.activeRequests)")
+                    }
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.secondary)
+
+                    if !server.lastRequestSummary.isEmpty {
+                        Text(server.lastRequestSummary)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Button {
+                        copyWithFeedback(server.curlResponsesExample, tag: "curl")
+                    } label: {
+                        Label(copiedTag == "curl" ? "已复制 curl 测试命令" : "复制 /v1/responses 测试命令（curl）",
+                              systemImage: copiedTag == "curl" ? "checkmark.circle.fill" : "terminal")
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color(.tertiarySystemBackground)))
+                            .foregroundStyle(copiedTag == "curl" ? Color.green : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(.systemBackground).opacity(colorScheme == .dark ? 0.45 : 0.85)))
+            }
+        }
+        .padding(16)
+        .background(cardBackground)
+    }
+
+    // MARK: - 2. 模型、Low Think 与端口配置
+
+    private var modelSelectionCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("开放模型与参数（支持 4B / 8B GGUF）")
+                    .font(.system(size: 16, weight: .semibold))
+                Spacer()
+                Button {
+                    showFileImporter = true
+                } label: {
+                    Label("导入 GGUF", systemImage: "folder.badge.plus")
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+                .disabled(server.isRunning || server.isStarting)
+            }
+
+            if model.models.isEmpty {
+                Text("Documents 目录下暂无 .gguf 文件。可通过上方「导入 GGUF」或在「文件」App 拖入任意 Qwen3 / Qwen3.5 4B / 8B 等 GGUF 模型。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.secondary)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(model.models) { entry in
+                        let isSelected = (server.selectedModelName == entry.name)
+                        Button {
+                            server.selectedModelName = entry.name
+                            server.savePreferences()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(entry.name)
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(Color.primary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                    Text(entry.displaySize)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(Color.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(isSelected
+                                      ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.10)
+                                      : Color(.tertiarySystemBackground)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(server.isRunning || server.isStarting)
+                    }
+                }
+
+                if let selectedEntry = model.models.first(where: { $0.name == server.selectedModelName }) {
+                    let assessment = diagnostics.memoryAssessment(forModelBytes: selectedEntry.sizeBytes)
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: assessment.level == "高风险" ? "exclamationmark.triangle.fill" : "memorychip")
+                            .foregroundStyle(assessment.level == "高风险" ? Color.orange : Color.secondary)
+                            .padding(.top, 2)
+                        Text("内存评估（\(assessment.level)）：\(assessment.detail)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(assessment.level == "高风险" ? Color.orange : Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("默认思考模式（Low Think 预算）")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.secondary)
+                Picker("思考模式", selection: $server.thinkMode) {
+                    ForEach(ServerThinkMode.allCases) { mode in
+                        Text(mode.shortTitle).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: server.thinkMode) { _, _ in
+                    server.updateLiveSettingsIfRunning()
+                }
+                Text("Low Think 在 C 层限制思考不超过 256 token，到上限自动注入 </think> 转入最终回答；请求体里也可通过 reasoning.effort 逐次覆盖。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("上下文（n_ctx）")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.secondary)
+                    Picker("上下文", selection: $server.contextLength) {
+                        ForEach(contextChoices, id: \.self) { val in
+                            Text("\(val)").tag(val)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(server.isRunning || server.isStarting)
+                }
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("默认最大输出")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.secondary)
+                    Picker("最大输出", selection: $server.defaultMaxOutputTokens) {
+                        ForEach(maxOutChoices, id: \.self) { val in
+                            Text("\(val)").tag(val)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: server.defaultMaxOutputTokens) { _, _ in
+                        server.updateLiveSettingsIfRunning()
+                    }
+                }
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("监听端口")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.secondary)
+                    TextField("8080", text: $server.portText)
+                        .keyboardType(.numberPad)
+                        .font(.system(size: 14, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color(.tertiarySystemBackground)))
+                        .disabled(server.isRunning || server.isStarting)
+                }
+                .frame(width: 110)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("可选 API Key（留空不校验）")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.secondary)
+                    TextField("sk-local-...", text: $server.apiKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .font(.system(size: 14, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color(.tertiarySystemBackground)))
+                        .onChange(of: server.apiKey) { _, _ in
+                            server.updateLiveSettingsIfRunning()
+                        }
+                }
+            }
+
+            Toggle(isOn: $server.unloadTranslatorWhenSeparateModel) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("启动服务时释放翻译模型（推荐 4B/8B 开启）")
+                        .font(.system(size: 14, weight: .medium))
+                    Text("腾出 1.3–2 GB 内存给大模型，停止服务后自动恢复翻译模型。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+            .disabled(server.isRunning || server.isStarting)
+        }
+        .padding(16)
+        .background(cardBackground)
+    }
+
+    // MARK: - 3. 锁屏保活与 OLED 防烧屏
+
+    private var lockScreenAndBurnInCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("锁屏运行策略与 OLED 防烧屏")
+                .font(.system(size: 16, weight: .semibold))
+
+            Toggle(isOn: $server.enableBackgroundAudioKeepAlive) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("静音音频后台保活（锁屏不断网）")
+                        .font(.system(size: 14, weight: .medium))
+                    Text("利用后台音频权限维持极低开销零振幅静音流，避免锁屏后系统挂起 TCP 监听（不影响其他 App 播放）。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .disabled(server.isRunning || server.isStarting)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("推理后端策略（应对 iOS 后台 Metal 限制）")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.secondary)
+
+                ForEach(ServerBackendMode.allCases) { mode in
+                    let selected = (server.backendMode == mode)
+                    Button {
+                        server.backendMode = mode
+                        server.updateLiveSettingsIfRunning()
+                    } label: {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mode.title)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(Color.primary)
+                                Text(mode.subtitle)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Color.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(selected
+                                  ? Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.10)
+                                  : Color(.tertiarySystemBackground)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("iPad Tandem OLED 防烧屏纯黑挂机")
+                    .font(.system(size: 14, weight: .semibold))
+                Text("OLED 屏幕上纯黑像素完全不发光。开启后保持前台满血 Metal GPU 推理，同时全屏纯黑 + 降低亮度 + 60 秒微像素漂移，避免长时间聆听或挂机烧屏。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Toggle("进入时自动将屏幕亮度调至最低（退出自动恢复）", isOn: $model.burnInDimBrightness)
+                    .font(.system(size: 13))
+
+                Toggle("全黑无字模式（100% 像素熄灭，双击屏幕唤醒）", isOn: $model.burnInPureBlackZeroPixels)
+                    .font(.system(size: 13))
+
+                Button {
+                    model.enterBurnInGuard()
+                } label: {
+                    Label("立即进入 OLED 防烧屏纯黑模式", systemImage: "moon.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.black))
+                        .foregroundStyle(Color.white)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .background(cardBackground)
+    }
+
+    // MARK: - 4. 长程任务与锁屏可实现性探测
+
+    private var longRunProbeCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("长程任务与锁屏可实现性探测")
+                .font(.system(size: 16, weight: .semibold))
+
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("热状态")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.secondary)
+                    Text(diagnostics.thermalStateText)
+                        .font(.system(size: 13, weight: .medium))
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("剩余可用内存")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.secondary)
+                    Text(diagnostics.availableMemoryText)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                }
+            }
+
+            Text(diagnostics.probeSummary)
+                .font(.system(size: 13))
+                .foregroundStyle(Color.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if diagnostics.isProbeRunning {
+                HStack(spacing: 12) {
+                    Text("已运行 \(diagnostics.probeElapsedSeconds) s")
+                    Text("后台 \(diagnostics.probeBackgroundSeconds) s")
+                    Text("锁屏 \(diagnostics.probeLockSeconds) s")
+                    Text(String(format: "最大间隔 %.1f s", diagnostics.probeMaxGapSeconds))
+                }
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(Color.secondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    if diagnostics.isProbeRunning {
+                        diagnostics.stopProbe(keepAudioAlive: server.isRunning && server.enableBackgroundAudioKeepAlive)
+                    } else {
+                        diagnostics.startProbe()
+                    }
+                } label: {
+                    Label(diagnostics.isProbeRunning ? "停止并生成探测结论" : "开始锁屏保活探针",
+                          systemImage: diagnostics.isProbeRunning ? "stop.circle.fill" : "waveform.path.ecg")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(diagnostics.isProbeRunning ? Color.orange : Color(.tertiarySystemBackground)))
+                        .foregroundStyle(diagnostics.isProbeRunning ? Color.white : Color.primary)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    copyWithFeedback(diagnostics.fullProbeReport, tag: "probe")
+                } label: {
+                    Label(copiedTag == "probe" ? "已复制" : "复制报告",
+                          systemImage: copiedTag == "probe" ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 14, weight: .medium))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(.tertiarySystemBackground)))
+                        .foregroundStyle(Color.primary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if !diagnostics.probeLogLines.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(diagnostics.probeLogLines.suffix(6), id: \.self) { line in
+                        Text(line)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(.tertiarySystemBackground)))
+            }
+        }
+        .padding(16)
+        .background(cardBackground)
+    }
+
+    // MARK: - 5. 服务日志
+
+    private var serverLogCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("局域网服务日志（最近）")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(server.recentLogs.suffix(10), id: \.self) { line in
+                    Text(line)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground)
+    }
+
+    // MARK: - 样式与工具
+
+    private var cardBackground: some View {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(Color(.secondarySystemBackground))
+    }
+
+    private func copyWithFeedback(_ text: String, tag: String) {
+        UIPasteboard.general.string = text
+        copiedTag = tag
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if copiedTag == tag {
+                copiedTag = ""
+            }
+        }
+    }
+}

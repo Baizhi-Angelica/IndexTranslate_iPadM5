@@ -341,8 +341,9 @@ enum ModelStore {
     /// 分块下载器：URLSessionDataTask + URLSessionDataDelegate，边收边写盘。
     /// 用它的原因：`URLSession.download(from:delegate:)` 的 async 版在真机上
     /// 不回调 didWriteData，导致下载进度一直是 0（用户以为没在下载）。
-    private final class ChunkDownloader: NSObject, URLSessionDataDelegate {
+    private final class ChunkDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
+        private let stateLock: NSLock = NSLock()
         private let tempURL: URL
         private let expectedFallback: Int64
         private let progress: @Sendable (Double) -> Void
@@ -444,11 +445,14 @@ enum ModelStore {
         func urlSession(_ session: URLSession,
                         task: URLSessionTask,
                         didCompleteWithError error: Error?) {
+            stateLock.lock()
             if let error: Error = error, self.failure == nil {
                 self.failure = ModelStore.modelError(error.localizedDescription)
             }
-            self.continuation?.resume()
+            let cont = self.continuation
             self.continuation = nil
+            stateLock.unlock()
+            cont?.resume()
         }
     }
 }

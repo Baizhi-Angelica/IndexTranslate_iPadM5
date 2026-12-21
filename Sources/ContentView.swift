@@ -78,11 +78,30 @@ struct ContentView: View {
             .padding(.bottom, isCompact ? 12 : 16)
             .frame(maxWidth: 1100)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if model.isBurnInGuardActive {
+                BurnInGuardView(
+                    statusLine: model.burnInStatusLine,
+                    detailLine: model.burnInDetailLine,
+                    dimBrightnessOnEnter: model.burnInDimBrightness,
+                    pureBlackZeroPixels: model.burnInPureBlackZeroPixels,
+                    onExit: {
+                        model.exitBurnInGuard()
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(100)
+            }
         }
         .sheet(isPresented: $showInfoSheet) {
             InfoSheet(model: model)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .onChange(of: model.isBurnInGuardActive) { _, active in
+            if active {
+                showInfoSheet = false
+            }
         }
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [UTType.data],
@@ -127,6 +146,16 @@ struct ContentView: View {
             }
 
             Spacer(minLength: 12)
+
+            Button {
+                model.enterBurnInGuard()
+            } label: {
+                Image(systemName: "moon.circle")
+                    .font(.system(size: 24, weight: .regular))
+                    .foregroundStyle(model.lanServer.isRunning ? Color.green : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("进入 OLED 防烧屏纯黑模式")
 
             Button {
                 showInfoSheet = true
@@ -666,6 +695,9 @@ private struct InfoSheet: View {
                     // 翻译需求：一级菜单只显示已选/已输入的内容，点进二级页面选择或输入
                     instructionSection
 
+                    // 实验功能：局域网 llama.cpp 服务 / OLED 防烧屏 / 长程锁屏探测
+                    experimentalSection
+
                     // 模型：当前选择、引导、已安装列表、下载
                 VStack(alignment: .leading, spacing: 8) {
                     Text("模型")
@@ -909,7 +941,7 @@ private struct InfoSheet: View {
                     Text("关于这个项目")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(Color.primary)
-                    Text("v1.3.0 新增：阿拉伯语输出（从右到左排版）、深色模式跟随系统、长句自动滚到底部、识别语言占用一键清除。\nv1.2.0：ⓘ →「翻译需求」（场景 / 自定义要求，可勾选记住到下次启动）、意大利语输入输出、俄语输出。")
+                    Text("v1.4.0-beta.1 新增：实验功能（局域网 llama.cpp HTTP 服务，支持 OpenAI Responses API 与 Chat Completions、任意 4B/8B GGUF、Low Think 预算控制）、静音音频锁屏保活与后台 CPU 兜底、iPad OLED 防烧屏纯黑挂机、长程锁屏可实现性探测与代码审计加固。\nv1.3.0：阿拉伯语输出（RTL 排版）、深色模式、长句滚底、识别语言占用清除。")
                         .font(.system(size: 13))
                         .foregroundStyle(Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1002,6 +1034,52 @@ private struct InfoSheet: View {
                     .foregroundStyle(model.errorMessage.isEmpty ? Color.green : Color.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    // MARK: 实验功能（局域网 llama.cpp 服务 / 防烧屏 / 长程探测）
+
+    private var experimentalSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("实验功能")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.secondary)
+
+            NavigationLink {
+                ExperimentalServerView(model: model,
+                                       server: model.lanServer,
+                                       diagnostics: model.longRunDiagnostics)
+            } label: {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text("局域网 LLM 服务与长程防烧屏")
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(Color.primary)
+                            if model.lanServer.isRunning {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 8, height: 8)
+                            }
+                        }
+                        Text(model.lanServer.isRunning
+                             ? "运行中 · \(model.lanServer.baseURLString)（\(model.lanServer.activeModelName)）"
+                             : "开启局域网 Responses API / 加载 4B·8B GGUF（Low Think）/ 锁屏保活与防烧屏")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(.secondarySystemBackground)))
+            }
+            .buttonStyle(.plain)
         }
     }
 

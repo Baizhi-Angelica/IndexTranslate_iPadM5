@@ -126,6 +126,18 @@ final class AppModel: ObservableObject {
     @Published var isLoadingModel: Bool = true
     @Published var isTranslating: Bool = false
 
+    // MARK: 实验功能：局域网 llama.cpp 服务 / 防烧屏 / 长程探测
+
+    let lanServer: LANServerManager = LANServerManager()
+    let longRunDiagnostics: LongRunDiagnostics = LongRunDiagnostics()
+
+    /// OLED 防烧屏纯黑遮罩是否激活
+    @Published var isBurnInGuardActive: Bool = false
+    /// 进入防烧屏模式时是否自动将屏幕亮度调至最低（退出自动恢复）
+    @Published var burnInDimBrightness: Bool = true
+    /// 全黑无字模式（100% 像素熄灭，双击唤醒）
+    @Published var burnInPureBlackZeroPixels: Bool = false
+
     // MARK: - 私有状态
 
     private let translator: LlamaTranslator = LlamaTranslator()
@@ -167,6 +179,130 @@ final class AppModel: ObservableObject {
     private var loadedModelFileName: String = ""
     /// 每次开始聆听自增，用来丢弃上一次会话迟到的 ASR 事件
     private var sessionToken: Int = 0
+    /// 电平 UI 节流时间戳（长程运行时降低 SwiftUI 重绘开销与发热）
+    private var lastLevelUpdateAt: TimeInterval = 0
+    /// 音频会话中断监听 token
+    private var audioSessionObservers: [NSObjectProtocol] = []
+    private var cancellables: Set<AnyCancellable> = []
+    /// 长程对话转写缓存上限（字符数），防止数小时会议导致内存与重排开销无限增长
+    private static let maxTranscriptChars: Int = 4000
+
+    init() {
+        lanServer.onPauseMainTranslator = { [weak self] in
+            guard let self = self else { return }
+            if self.isListening {
+                await self.stopListening()
+            }
+            self.generation += 1
+            self.jobs.removeAll()
+            self.isModelReady = false
+            self.statusText = "局域网服务占用模型中"
+            let translatorRef = self.translator
+            await Task.detached {
+                translatorRef.unload()
+            }.value
+        }
+        lanServer.onResumeMainTranslator = { [weak self] in
+            guard let self = self else { return }
+            self.updateIdleTimer()
+            self.loadModelIfNeeded()
+        }
+        lanServer.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+        lanServer.$isRunning
+            .sink { [weak self] _ in
+                self?.updateIdleTimer()
+            }
+            .store(in: &cancellables)
+        registerAudioSessionObservers()
+    }
+
+    deinit {
+        for token in audioSessionObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    // MARK: - 防烧屏与常亮管理
+
+    func enterBurnInGuard() {
+        isBurnInGuardActive = true
+        updateIdleTimer()
+    }
+
+    func exitBurnInGuard() {
+        isBurnInGuardActive = false
+        updateIdleTimer()
+    }
+
+    func updateIdleTimer() {
+        UIApplication.shared.isIdleTimerDisabled = isListening || isBurnInGuardActive || lanServer.isRunning
+    }
+
+    var burnInStatusLine: String {
+        if lanServer.isRunning {
+            return "局域网服务运行中 · \(lanServer.baseURLString)"
+        }
+        if isListening {
+            return "语音翻译聆听中（\(asrEngineName.isEmpty ? "本地" : asrEngineName)）"
+        }
+        return "OLED 防烧屏待机中"
+    }
+
+    var burnInDetailLine: String {
+        if lanServer.isRunning {
+            let req = "请求 \(lanServer.totalRequests)（进行中 \(lanServer.activeRequests)）"
+            let backend = lanServer.activeBackendLabel.isEmpty ? "" : " · \(lanServer.activeBackendLabel)"
+            return "\(lanServer.activeModelName)\(backend) · \(req)"
+        }
+        if !translation.isEmpty {
+            return String(translation.prefix(48))
+        }
+        return "热状态：\(longRunDiagnostics.thermalStateText) · 内存 \(longRunDiagnostics.availableMemoryText)"
+    }
+
+    private func registerAudioSessionObservers() {
+        let nc = NotificationCenter.default
+        audioSessionObservers.append(
+            nc.addObserver(forName: AVAudioSession.interruptionNotification,
+                           object: AVAudioSession.sharedInstance(),
+                           queue: .main) { [weak self] notification in
+                guard let userInfo = notification.userInfo,
+                      let rawType = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    guard let self = self, self.isListening else { return }
+                    if type == .began {
+                        await self.stopListening()
+                        self.showStatusNotice("录音被系统音频打断，已安全暂停聆听", duration: 5.0)
+                    }
+                }
+            }
+        )
+        audioSessionObservers.append(
+            nc.addObserver(forName: AVAudioSession.routeChangeNotification,
+                           object: AVAudioSession.sharedInstance(),
+                           queue: .main) { [weak self] notification in
+                guard let userInfo = notification.userInfo,
+                      let rawReason = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) else {
+                    return
+                }
+                if reason == .oldDeviceUnavailable {
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.isListening else { return }
+                        await self.stopListening()
+                        self.showStatusNotice("音频输入设备已断开，已停止聆听", duration: 4.0)
+                    }
+                }
+            }
+        )
+    }
 
     // MARK: - 启动
 
@@ -402,6 +538,9 @@ final class AppModel: ObservableObject {
             localeIDs = [localeIDs[0]]
         }
         activeLocaleIDs = Set(localeIDs)
+        // 若后台静音保活在运行，先让出 AVAudioSession 给 ASR 录音（录音本身满足后台音频保活）
+        BackgroundAudioKeeper.shared.suspendForASR()
+
         sessionToken += 1
         let token: Int = sessionToken
         statusText = "正在启动语音识别…"
@@ -416,14 +555,15 @@ final class AppModel: ObservableObject {
             isListening = true
             level = 0
             statusText = "聆听中…（" + asrEngineName + "）"
-            UIApplication.shared.isIdleTimerDisabled = true
+            updateIdleTimer()
             Task { @MainActor [weak self] in
                 await self?.refreshReservedSpeechLocales()
             }
         } catch {
             asr = nil
             isListening = false
-            UIApplication.shared.isIdleTimerDisabled = false
+            updateIdleTimer()
+            BackgroundAudioKeeper.shared.resumeAfterASR()
             await handleSpeechStartError(error)
             statusText = isModelReady ? "就绪" : statusText
         }
@@ -440,7 +580,8 @@ final class AppModel: ObservableObject {
         level = 0
         levelPeak = 0.45
         livePartial = ""
-        UIApplication.shared.isIdleTimerDisabled = false
+        updateIdleTimer()
+        BackgroundAudioKeeper.shared.resumeAfterASR()
         statusNoticeToken += 1
         statusNoticeUntil = nil
 
@@ -478,6 +619,11 @@ final class AppModel: ObservableObject {
             handleFinal(localeID: localeID, text: text)
 
         case let .level(value):
+            // 防烧屏黑屏模式下跳过高频电平 UI 刷新；正常模式下节流至 ~10 Hz 降低长程发热
+            if isBurnInGuardActive { return }
+            let nowTS: TimeInterval = ProcessInfo.processInfo.systemUptime
+            if nowTS - lastLevelUpdateAt < 0.09 { return }
+            lastLevelUpdateAt = nowTS
             // 自适应归一化：宽范围 dB 原始值 + 慢衰减峰值，正常说话大半格、喊叫接近满格
             let rms: Double = Double(max(value, 0.000001))
             let db: Double = 20.0 * log10(rms)
@@ -664,6 +810,10 @@ final class AppModel: ObservableObject {
                 needsSpace = true
             }
             finalizedTranscript += (needsSpace ? " " : "") + trimmed
+        }
+        // 审计修复：限制长程会话的累计转写长度，防止数小时会议导致内存与 SwiftUI 布局退化
+        if finalizedTranscript.count > AppModel.maxTranscriptChars {
+            finalizedTranscript = String(finalizedTranscript.suffix(AppModel.maxTranscriptChars))
         }
         transcript = finalizedTranscript
     }
@@ -907,6 +1057,29 @@ final class AppModel: ObservableObject {
                 self.isLoadingModel = false
                 self.statusText = "模型导入失败"
                 self.setError("模型导入失败：" + error.localizedDescription)
+            }
+        }
+    }
+
+    /// 供「实验功能 → 局域网服务」导入任意 GGUF（如 4B/8B）：仅拷贝到 Documents 并选中给 server，不覆盖翻译模型。
+    func importModelForServer(url: URL) {
+        guard !isDownloading, !lanServer.isRunning, !lanServer.isStarting else { return }
+        let sourceURL: URL = url
+        lanServer.errorMessage = ""
+        lanServer.statusText = "正在导入 GGUF…"
+        Task { @MainActor in
+            do {
+                let importedURL: URL = try await Task.detached {
+                    try ModelStore.importModel(from: sourceURL)
+                }.value
+                let importedName = importedURL.lastPathComponent
+                self.refreshModels()
+                self.lanServer.selectedModelName = importedName
+                self.lanServer.savePreferences()
+                self.lanServer.statusText = "已导入：\(importedName)"
+            } catch {
+                self.lanServer.errorMessage = "导入 GGUF 失败：" + error.localizedDescription
+                self.lanServer.statusText = "导入失败"
             }
         }
     }
@@ -1223,6 +1396,9 @@ final class AppModel: ObservableObject {
         lines.append("错误：" + (errorMessage.isEmpty ? "无" : errorMessage))
         lines.append("支持语言：" + (supportedLocalesText.isEmpty ? "暂无" : supportedLocalesText))
         lines.append("已占用识别语言：" + reservedLocalesDiagnosticText)
+        lines.append("热状态：" + longRunDiagnostics.thermalStateText)
+        lines.append("剩余可用内存：" + longRunDiagnostics.availableMemoryText)
+        lines.append("局域网服务：" + (lanServer.isRunning ? "运行中（" + lanServer.baseURLString + " · " + lanServer.activeModelName + " · " + lanServer.activeBackendLabel + "）" : "未启动"))
         lines.append("状态：" + statusText)
         return lines.joined(separator: "\n")
     }
