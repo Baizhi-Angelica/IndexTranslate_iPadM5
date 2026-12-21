@@ -135,8 +135,6 @@ final class AppModel: ObservableObject {
     @Published var isBurnInGuardActive: Bool = false
     /// 进入防烧屏模式时是否自动将屏幕亮度调至最低（退出自动恢复）
     @Published var burnInDimBrightness: Bool = true
-    /// 全黑无字模式（100% 像素熄灭，双击唤醒）
-    @Published var burnInPureBlackZeroPixels: Bool = false
 
     // MARK: - 私有状态
 
@@ -207,6 +205,9 @@ final class AppModel: ObservableObject {
             self.updateIdleTimer()
             self.loadModelIfNeeded()
         }
+        lanServer.onAutoEnterBurnIn = { [weak self] in
+            self?.enterBurnInGuard()
+        }
         lanServer.objectWillChange
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
@@ -255,8 +256,7 @@ final class AppModel: ObservableObject {
     var burnInDetailLine: String {
         if lanServer.isRunning {
             let req = "请求 \(lanServer.totalRequests)（进行中 \(lanServer.activeRequests)）"
-            let backend = lanServer.activeBackendLabel.isEmpty ? "" : " · \(lanServer.activeBackendLabel)"
-            return "\(lanServer.activeModelName)\(backend) · \(req)"
+            return "\(lanServer.activeModelName) · Metal · \(lanServer.activeContextLength / 1024)K · \(req)"
         }
         if !translation.isEmpty {
             return String(translation.prefix(48))
@@ -1398,7 +1398,7 @@ final class AppModel: ObservableObject {
         lines.append("已占用识别语言：" + reservedLocalesDiagnosticText)
         lines.append("热状态：" + longRunDiagnostics.thermalStateText)
         lines.append("剩余可用内存：" + longRunDiagnostics.availableMemoryText)
-        lines.append("局域网服务：" + (lanServer.isRunning ? "运行中（" + lanServer.baseURLString + " · " + lanServer.activeModelName + " · " + lanServer.activeBackendLabel + "）" : "未启动"))
+        lines.append("局域网服务：" + (lanServer.isRunning ? "运行中（" + lanServer.baseURLString + " · " + lanServer.activeModelName + " · Metal · " + String(lanServer.activeContextLength / 1024) + "K）" : "未启动"))
         lines.append("状态：" + statusText)
         return lines.joined(separator: "\n")
     }

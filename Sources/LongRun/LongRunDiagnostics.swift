@@ -79,22 +79,26 @@ final class LongRunDiagnostics: ObservableObject {
         }
     }
 
-    /// 评估选中模型文件大小相对当前剩余 Jetsam 内存的风险。
-    func memoryAssessment(forModelBytes bytes: Int64) -> (level: String, detail: String) {
+    /// 评估选中模型文件大小 + 上下文 KV Cache 相对当前剩余 Jetsam 内存的风险。
+    func memoryAssessment(forModelBytes bytes: Int64, contextLength: Int32 = 8192) -> (level: String, detail: String) {
         refreshHardwareTelemetry()
         guard availableMemoryBytes > 0, bytes > 0 else {
             return ("未知", "无法读取当前可用内存。")
         }
-        // 经验值：GGUF 权重 + KV cache + Metal 工作区通常需要文件体积的 ~1.25x–1.4x
-        let estimatedNeed = Double(bytes) * 1.3
+        // 经验估算：权重与 Metal 工作区约 1.2x 文件大小 + KV Cache（按模型规模估算每 1K ctx 约 64–150 MB）
+        let isLargeModel = bytes >= 3_500_000_000
+        let kvBytesPer1K: Double = isLargeModel ? 140.0 * 1024 * 1024 : 72.0 * 1024 * 1024
+        let kvNeed = (Double(max(contextLength, 2048)) / 1024.0) * kvBytesPer1K
+        let estimatedNeed = Double(bytes) * 1.2 + kvNeed
         let avail = Double(availableMemoryBytes)
         let ratio = estimatedNeed / max(avail, 1.0)
+        let needStr = ModelStore.humanSize(Int64(estimatedNeed))
         if ratio < 0.65 {
-            return ("充裕", "预计占用约 \(ModelStore.humanSize(Int64(estimatedNeed)))，当前剩余可用 \(availableMemoryText)，可稳定运行。")
+            return ("充裕", "模型+\(contextLength / 1024)K KV 预计占用约 \(needStr)，当前剩余可用 \(availableMemoryText)，可稳定运行。")
         } else if ratio < 0.90 {
-            return ("偏紧", "预计占用约 \(ModelStore.humanSize(Int64(estimatedNeed)))，接近当前剩余可用 \(availableMemoryText)，建议开启「启动服务时释放翻译模型」并选用 2048/4096 上下文。")
+            return ("偏紧", "模型+\(contextLength / 1024)K KV 预计占用约 \(needStr)，接近剩余可用 \(availableMemoryText)，建议开启「启动服务时释放翻译模型」或选用 8K/16K 上下文。")
         } else {
-            return ("高风险", "预计占用约 \(ModelStore.humanSize(Int64(estimatedNeed)))，超过或紧贴当前剩余可用 \(availableMemoryText)，直接加载可能触发 iOS Jetsam 闪退，建议换用 Q4_K_M 或更小量化。")
+            return ("高风险", "模型+\(contextLength / 1024)K KV 预计占用约 \(needStr)，超过或紧贴剩余可用 \(availableMemoryText)，可能触发 iOS Jetsam 闪退，建议调低上下文长度或换用 Q4_K_M。")
         }
     }
 
@@ -145,7 +149,7 @@ final class LongRunDiagnostics: ObservableObject {
         if probeBackgroundSeconds == 0 && probeLockSeconds == 0 {
             verdict = "探测已停止（本次未检测到进入后台/锁屏，最大心跳间隔 \(String(format: "%.1f", probeMaxGapSeconds)) s）。"
         } else if survived {
-            verdict = "锁屏保活可行：后台存活 \(probeBackgroundSeconds) s（锁屏 \(probeLockSeconds) s），最大心跳间隔 \(String(format: "%.1f", probeMaxGapSeconds)) s，未被系统挂起。注意：iOS 仍禁止后台提交 Metal GPU，真锁屏推理请选「纯 CPU」或「后台自动切 CPU」，满血 Metal 请用「防烧屏纯黑挂机」。"
+            verdict = "锁屏保活可行：后台存活 \(probeBackgroundSeconds) s（锁屏 \(probeLockSeconds) s），最大心跳间隔 \(String(format: "%.1f", probeMaxGapSeconds)) s，未被系统挂起。注意：iOS 禁止在真正锁屏后台提交 Metal GPU，满血 Metal 挂机请开启「实验功能 → 全黑防烧屏模式」。"
         } else {
             verdict = "检测到后台挂起/中断：后台累计 \(probeBackgroundSeconds) s，最大心跳间隔 \(String(format: "%.1f", probeMaxGapSeconds)) s。请确认静音保活已启用、未开启省电模式强杀，或改用「防烧屏纯黑挂机」。"
         }

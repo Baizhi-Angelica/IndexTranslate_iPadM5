@@ -4,11 +4,12 @@
 //
 //  局域网 llama.cpp HTTP 服务（实验功能）：
 //  - 基于 Apple 原生 Network.framework（NWListener / NWConnection），零第三方依赖；
+//  - 全程使用 Metal GPU（满血 M5 加速），配合前台 OLED 防烧屏纯黑滚动挂机使用；
 //  - 支持 OpenAI Responses API（POST /v1/responses，流式 SSE 与非流式）、
 //    OpenAI Chat Completions API（POST /v1/chat/completions）、
 //    模型列表（GET /v1/models）与健康检查（GET /health）；
-//  - 支持加载 Documents 里的任意 .gguf 模型（如 4B / 8B 思考模型）并控制 Low Think token 预算；
-//  - 支持静音音频后台保活与多种锁屏推理策略（防烧屏前台 Metal / 纯 CPU 真锁屏 / 后台自动切 CPU）。
+//  - 支持加载 Documents 里的任意 .gguf 模型（如 4B / 8B 思考模型）、
+//    自定义上下文长度（推荐 8K–16K，最大 64K = 65536）与 Low Think token 预算控制。
 //
 
 import Combine
@@ -17,7 +18,7 @@ import Foundation
 import Network
 import UIKit
 
-// MARK: - 配置枚举
+// MARK: - 思考模式
 
 enum ServerThinkMode: String, CaseIterable, Identifiable {
     case off    = "none"
@@ -72,30 +73,53 @@ enum ServerThinkMode: String, CaseIterable, Identifiable {
     }
 }
 
-enum ServerBackendMode: String, CaseIterable, Identifiable {
-    case metalForeground = "metal_foreground"
-    case cpuLockScreen   = "cpu_lock_screen"
-    case autoFallbackCPU = "auto_fallback_cpu"
+// MARK: - 跨线程共享状态盒（避免 @MainActor 隔离冲突）
 
-    var id: String { rawValue }
+private struct ServerConfigSnapshot: Sendable {
+    let modelPath: String
+    let modelName: String
+    let contextLength: Int32
+    let defaultMaxOutputTokens: Int32
+    let thinkMode: ServerThinkMode
+    let apiKey: String
+}
 
-    var title: String {
-        switch self {
-        case .metalForeground: return "Metal GPU（防烧屏黑屏推荐）"
-        case .cpuLockScreen:   return "纯 CPU（真锁屏后台可用）"
-        case .autoFallbackCPU: return "自动切换（前台 Metal / 锁屏切 CPU）"
-        }
+private final class ServerSharedState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var config: ServerConfigSnapshot?
+    private var inBackground: Bool = false
+
+    func setConfig(_ newConfig: ServerConfigSnapshot?) {
+        lock.lock()
+        config = newConfig
+        lock.unlock()
     }
 
-    var subtitle: String {
-        switch self {
-        case .metalForeground:
-            return "满血 M5 GPU 速度；若锁屏进后台则安全返回 503 防止 iOS 强杀，推荐配合「OLED 防烧屏纯黑挂机」。"
-        case .cpuLockScreen:
-            return "全程使用 CPU（n_gpu_layers=0），配合静音音频保活可在真锁屏下直接响应局域网请求。"
-        case .autoFallbackCPU:
-            return "前台用 Metal；检测到锁屏后台请求时自动切 CPU 推理（首次切换需重新加载几秒），回前台可恢复 Metal。"
+    func updateLive(defaultMaxOutputTokens: Int32, thinkMode: ServerThinkMode, apiKey: String) {
+        lock.lock()
+        if let old = config {
+            config = ServerConfigSnapshot(
+                modelPath: old.modelPath,
+                modelName: old.modelName,
+                contextLength: old.contextLength,
+                defaultMaxOutputTokens: defaultMaxOutputTokens,
+                thinkMode: thinkMode,
+                apiKey: apiKey
+            )
         }
+        lock.unlock()
+    }
+
+    func setInBackground(_ value: Bool) {
+        lock.lock()
+        inBackground = value
+        lock.unlock()
+    }
+
+    func snapshot() -> (config: ServerConfigSnapshot?, inBackground: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (config, inBackground)
     }
 }
 
@@ -104,16 +128,29 @@ enum ServerBackendMode: String, CaseIterable, Identifiable {
 @MainActor
 final class LANServerManager: ObservableObject {
 
+    /// 上下文长度范围：最小 2K，推荐 8K，上限 64K（65536）
+    static let minContextLength: Int32 = 2048
+    static let recommendedContextLength: Int32 = 8192
+    static let maxContextLength: Int32 = 65536
+    static let contextPresets: [(label: String, value: Int32)] = [
+        ("4K", 4096),
+        ("8K 推荐", 8192),
+        ("16K", 16384),
+        ("32K", 32768),
+        ("64K 最大", 65536),
+    ]
+
     // MARK: - 可配置项（UserDefaults 持久化）
 
     @Published var portText: String = "8080"
     @Published var selectedModelName: String = ""
-    @Published var contextLength: Int32 = 4096
+    @Published var contextLength: Int32 = LANServerManager.recommendedContextLength
+    @Published var customContextText: String = "8192"
     @Published var defaultMaxOutputTokens: Int32 = 1024
     @Published var thinkMode: ServerThinkMode = .low
-    @Published var backendMode: ServerBackendMode = .autoFallbackCPU
     @Published var apiKey: String = ""
     @Published var enableBackgroundAudioKeepAlive: Bool = true
+    @Published var autoEnterBurnInOnStart: Bool = false
     @Published var unloadTranslatorWhenSeparateModel: Bool = true
 
     // MARK: - 运行状态
@@ -125,15 +162,16 @@ final class LANServerManager: ObservableObject {
     @Published var lanIPAddress: String = ""
     @Published var activeModelName: String = ""
     @Published var activeModelDescription: String = ""
-    @Published var activeBackendLabel: String = ""
+    @Published var activeContextLength: Int32 = 0
     @Published var totalRequests: Int = 0
     @Published var activeRequests: Int = 0
     @Published var lastRequestSummary: String = ""
     @Published var recentLogs: [String] = []
 
-    /// 当需要释放/恢复主翻译器以腾出内存给 4B/8B 模型时，通过回调协调 AppModel。
+    /// 协调主翻译器释放/恢复，以及自动进入防烧屏黑屏
     var onPauseMainTranslator: (() async -> Void)?
     var onResumeMainTranslator: (() -> Void)?
+    var onAutoEnterBurnIn: (() -> Void)?
 
     // MARK: - 内部成员
 
@@ -141,35 +179,20 @@ final class LANServerManager: ObservableObject {
     private let serverQueue = DispatchQueue(label: "com.baizhiangelica.itx.lanserver", qos: .userInitiated)
     private let inferenceQueue = DispatchQueue(label: "com.baizhiangelica.itx.lanserver.infer", qos: .userInitiated)
     private let engine = LlamaTranslator(configureLogFile: false)
+    private let sharedState = ServerSharedState()
     private var didPauseMainTranslator: Bool = false
-    private var isAppInBackgroundSnapshot: Bool = false
     private var lifecycleObservers: [NSObjectProtocol] = []
 
-    /// 供后台线程读取的线程安全配置快照
-    private struct ConfigSnapshot: Sendable {
-        let modelPath: String
-        let modelName: String
-        let contextLength: Int32
-        let defaultMaxOutputTokens: Int32
-        let thinkMode: ServerThinkMode
-        let backendMode: ServerBackendMode
-        let apiKey: String
-    }
-
-    private let stateLock = NSLock()
-    private var activeConfig: ConfigSnapshot?
-    private var bgFlag: Bool = false
-
     private enum DefaultsKey {
-        static let port        = "itx.lanserver.port"
-        static let model       = "itx.lanserver.model"
-        static let ctx         = "itx.lanserver.ctx"
-        static let maxOut      = "itx.lanserver.maxOut"
-        static let thinkMode   = "itx.lanserver.thinkMode"
-        static let backendMode = "itx.lanserver.backendMode"
-        static let apiKey      = "itx.lanserver.apiKey"
-        static let bgAudio     = "itx.lanserver.bgAudio"
-        static let unloadMain  = "itx.lanserver.unloadMain"
+        static let port         = "itx.lanserver.port"
+        static let model        = "itx.lanserver.model"
+        static let ctx          = "itx.lanserver.ctx"
+        static let maxOut       = "itx.lanserver.maxOut"
+        static let thinkMode    = "itx.lanserver.thinkMode"
+        static let apiKey       = "itx.lanserver.apiKey"
+        static let bgAudio      = "itx.lanserver.bgAudio"
+        static let autoBurnIn   = "itx.lanserver.autoBurnIn"
+        static let unloadMain   = "itx.lanserver.unloadMain"
     }
 
     init() {
@@ -216,6 +239,28 @@ final class LANServerManager: ObservableObject {
         """
     }
 
+    func selectContextLength(_ value: Int32) {
+        let clamped = max(Self.minContextLength, min(Self.maxContextLength, value))
+        contextLength = clamped
+        customContextText = String(clamped)
+        savePreferences()
+    }
+
+    func applyCustomContextText() {
+        let trimmed = customContextText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let parsed: Int32?
+        if trimmed.hasSuffix("k"), let num = Int32(trimmed.dropLast()) {
+            parsed = num * 1024
+        } else {
+            parsed = Int32(trimmed)
+        }
+        if let value = parsed {
+            selectContextLength(value)
+        } else {
+            customContextText = String(contextLength)
+        }
+    }
+
     // MARK: - 偏好读写
 
     func savePreferences() {
@@ -225,9 +270,9 @@ final class LANServerManager: ObservableObject {
         d.set(Int(contextLength), forKey: DefaultsKey.ctx)
         d.set(Int(defaultMaxOutputTokens), forKey: DefaultsKey.maxOut)
         d.set(thinkMode.rawValue, forKey: DefaultsKey.thinkMode)
-        d.set(backendMode.rawValue, forKey: DefaultsKey.backendMode)
         d.set(apiKey, forKey: DefaultsKey.apiKey)
         d.set(enableBackgroundAudioKeepAlive, forKey: DefaultsKey.bgAudio)
+        d.set(autoEnterBurnInOnStart, forKey: DefaultsKey.autoBurnIn)
         d.set(unloadTranslatorWhenSeparateModel, forKey: DefaultsKey.unloadMain)
     }
 
@@ -236,18 +281,25 @@ final class LANServerManager: ObservableObject {
         if let p = d.string(forKey: DefaultsKey.port), !p.isEmpty { portText = p }
         if let m = d.string(forKey: DefaultsKey.model) { selectedModelName = m }
         let ctx = d.integer(forKey: DefaultsKey.ctx)
-        if ctx >= 1024 { contextLength = Int32(ctx) }
+        if ctx >= Int(Self.minContextLength) {
+            let clamped = min(Int32(ctx), Self.maxContextLength)
+            contextLength = clamped
+            customContextText = String(clamped)
+        } else {
+            contextLength = Self.recommendedContextLength
+            customContextText = String(Self.recommendedContextLength)
+        }
         let maxOut = d.integer(forKey: DefaultsKey.maxOut)
         if maxOut >= 64 { defaultMaxOutputTokens = Int32(maxOut) }
         if let rawThink = d.string(forKey: DefaultsKey.thinkMode), let t = ServerThinkMode(rawValue: rawThink) {
             thinkMode = t
         }
-        if let rawBackend = d.string(forKey: DefaultsKey.backendMode), let b = ServerBackendMode(rawValue: rawBackend) {
-            backendMode = b
-        }
         if let k = d.string(forKey: DefaultsKey.apiKey) { apiKey = k }
         if d.object(forKey: DefaultsKey.bgAudio) != nil {
             enableBackgroundAudioKeepAlive = d.bool(forKey: DefaultsKey.bgAudio)
+        }
+        if d.object(forKey: DefaultsKey.autoBurnIn) != nil {
+            autoEnterBurnInOnStart = d.bool(forKey: DefaultsKey.autoBurnIn)
         }
         if d.object(forKey: DefaultsKey.unloadMain) != nil {
             unloadTranslatorWhenSeparateModel = d.bool(forKey: DefaultsKey.unloadMain)
@@ -270,6 +322,7 @@ final class LANServerManager: ObservableObject {
 
     func startServer() async {
         guard !isRunning, !isStarting else { return }
+        applyCustomContextText()
         savePreferences()
         refreshLANIP()
         errorMessage = ""
@@ -283,9 +336,8 @@ final class LANServerManager: ObservableObject {
 
         selectedModelName = targetEntry.name
         isStarting = true
-        statusText = "正在加载模型并启动局域网服务…"
+        statusText = "正在加载模型（Metal GPU）并启动局域网服务…"
 
-        // 为 4B/8B 等大模型腾出内存：先卸载主翻译器
         if unloadTranslatorWhenSeparateModel {
             didPauseMainTranslator = true
             await onPauseMainTranslator?()
@@ -293,19 +345,19 @@ final class LANServerManager: ObservableObject {
             didPauseMainTranslator = false
         }
 
-        let initialGPULayers: Int32 = (backendMode == .cpuLockScreen) ? 0 : LlamaTranslator.recommendedGPULayers
+        let gpuLayers: Int32 = LlamaTranslator.recommendedGPULayers
         let modelPath = targetEntry.url.path
         let nCtx = contextLength
         let engineRef = self.engine
 
         do {
             try await Task.detached(priority: .userInitiated) {
-                try engineRef.load(modelPath: modelPath, nCtx: nCtx, nGpuLayers: initialGPULayers)
+                try engineRef.load(modelPath: modelPath, nCtx: nCtx, nGpuLayers: gpuLayers)
             }.value
         } catch {
             isStarting = false
             statusText = "模型加载失败"
-            errorMessage = "局域网服务加载模型失败：\(error.localizedDescription)"
+            errorMessage = "局域网服务加载模型失败：\(error.localizedDescription)（如上下文设为 32K/64K 导致内存不足，请调低 n_ctx 后重试）"
             if didPauseMainTranslator {
                 didPauseMainTranslator = false
                 onResumeMainTranslator?()
@@ -313,29 +365,24 @@ final class LANServerManager: ObservableObject {
             return
         }
 
-        let snapshot = ConfigSnapshot(
+        let snapshot = ServerConfigSnapshot(
             modelPath: modelPath,
             modelName: targetEntry.name,
             contextLength: nCtx,
             defaultMaxOutputTokens: defaultMaxOutputTokens,
             thinkMode: thinkMode,
-            backendMode: backendMode,
             apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         )
-        stateLock.lock()
-        activeConfig = snapshot
-        stateLock.unlock()
+        sharedState.setConfig(snapshot)
 
-        // 启动静音音频保活
         if enableBackgroundAudioKeepAlive {
             if let audioErr = BackgroundAudioKeeper.shared.start() {
                 appendLog("警告：\(audioErr)")
             } else {
-                appendLog("已开启静音音频后台保活")
+                appendLog("已开启静音音频保活")
             }
         }
 
-        // 启动 NWListener
         guard let nwPort = NWEndpoint.Port(rawValue: effectivePort) else {
             isStarting = false
             errorMessage = "端口无效（请填写 1024–65535）"
@@ -357,10 +404,13 @@ final class LANServerManager: ObservableObject {
                         self.isRunning = true
                         self.activeModelName = targetEntry.name
                         self.activeModelDescription = self.engine.modelDescription
-                        self.activeBackendLabel = (initialGPULayers > 0) ? "Metal GPU" : "CPU"
+                        self.activeContextLength = nCtx
                         self.refreshLANIP()
                         self.statusText = "运行中 · \(self.baseURLString)"
-                        self.appendLog("服务已启动：\(self.baseURLString) | 模型 \(targetEntry.name) | 后端 \(self.activeBackendLabel) | n_ctx=\(nCtx)")
+                        self.appendLog("服务已启动：\(self.baseURLString) | 模型 \(targetEntry.name) | Metal GPU | n_ctx=\(nCtx)")
+                        if self.autoEnterBurnInOnStart {
+                            self.onAutoEnterBurnIn?()
+                        }
                     case .failed(let err):
                         self.errorMessage = "局域网监听失败：\(err.localizedDescription)"
                         self.appendLog("监听失败：\(err.localizedDescription)")
@@ -397,17 +447,14 @@ final class LANServerManager: ObservableObject {
     func stopServer() {
         listener?.cancel()
         listener = nil
-
-        stateLock.lock()
-        activeConfig = nil
-        stateLock.unlock()
+        sharedState.setConfig(nil)
 
         isRunning = false
         isStarting = false
         activeRequests = 0
         activeModelName = ""
         activeModelDescription = ""
-        activeBackendLabel = ""
+        activeContextLength = 0
         statusText = "已停止"
 
         if enableBackgroundAudioKeepAlive {
@@ -430,19 +477,11 @@ final class LANServerManager: ObservableObject {
 
     func updateLiveSettingsIfRunning() {
         savePreferences()
-        stateLock.lock()
-        if let old = activeConfig {
-            activeConfig = ConfigSnapshot(
-                modelPath: old.modelPath,
-                modelName: old.modelName,
-                contextLength: old.contextLength,
-                defaultMaxOutputTokens: defaultMaxOutputTokens,
-                thinkMode: thinkMode,
-                backendMode: backendMode,
-                apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
-        }
-        stateLock.unlock()
+        sharedState.updateLive(
+            defaultMaxOutputTokens: defaultMaxOutputTokens,
+            thinkMode: thinkMode,
+            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 
     // MARK: - 网络与 IP 工具
@@ -493,25 +532,19 @@ final class LANServerManager: ObservableObject {
         lifecycleObservers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                self.isAppInBackgroundSnapshot = true
-                self.stateLock.lock()
-                self.bgFlag = true
-                self.stateLock.unlock()
+                self.sharedState.setInBackground(true)
                 if self.isRunning {
-                    self.appendLog("进入后台/锁屏（当前策略：\(self.backendMode.title)）")
+                    self.appendLog("进入后台/锁屏（iOS 禁止后台 Metal GPU，建议切回前台开启防烧屏黑屏）")
                 }
             }
         })
         lifecycleObservers.append(nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                self.isAppInBackgroundSnapshot = false
-                self.stateLock.lock()
-                self.bgFlag = false
-                self.stateLock.unlock()
+                self.sharedState.setInBackground(false)
                 self.refreshLANIP()
                 if self.isRunning {
-                    self.appendLog("返回前台")
+                    self.appendLog("返回前台，Metal GPU 推理可用")
                 }
             }
         })
@@ -546,8 +579,8 @@ final class LANServerManager: ObservableObject {
                 acc.append(data)
             }
 
-            if acc.count > 4 * 1024 * 1024 {
-                self.sendJSONResponse(on: connection, status: "413 Payload Too Large", object: ["error": ["message": "Request body exceeds 4 MB limit"]])
+            if acc.count > 8 * 1024 * 1024 {
+                self.sendJSONResponse(on: connection, status: "413 Payload Too Large", object: ["error": ["message": "Request body exceeds 8 MB limit"]])
                 return
             }
 
@@ -610,17 +643,12 @@ final class LANServerManager: ObservableObject {
             return
         }
 
-        stateLock.lock()
-        let config = activeConfig
-        let inBackground = bgFlag
-        stateLock.unlock()
-
-        guard let config = config else {
+        let snap = sharedState.snapshot()
+        guard let config = snap.config else {
             sendJSONResponse(on: connection, status: "503 Service Unavailable", object: ["error": ["message": "Server is stopping"]])
             return
         }
 
-        // API Key 校验（/health 放行方便探活）
         if req.path != "/health" && !config.apiKey.isEmpty {
             let auth = req.headers["authorization"] ?? ""
             if auth != "Bearer \(config.apiKey)" {
@@ -633,16 +661,14 @@ final class LANServerManager: ObservableObject {
         case ("GET", "/health"):
             let availMB = Int(LlamaTranslator.availableMemoryBytes / (1024 * 1024))
             let thermal = Self.thermalStringNonisolated(ProcessInfo.processInfo.thermalState)
-            let backend = engine.loadedGPULayers > 0 ? "metal" : "cpu"
             sendJSONResponse(on: connection, status: "200 OK", object: [
                 "status": "ok",
                 "model": config.modelName,
                 "model_description": engine.modelDescription,
-                "backend": backend,
-                "backend_mode": config.backendMode.rawValue,
+                "backend": "metal",
                 "think_mode": config.thinkMode.rawValue,
                 "context_length": config.contextLength,
-                "app_state": inBackground ? "background" : "foreground",
+                "app_state": snap.inBackground ? "background" : "foreground",
                 "thermal_state": thermal,
                 "available_memory_mb": availMB,
             ])
@@ -683,7 +709,7 @@ final class LANServerManager: ObservableObject {
 
     // MARK: - OpenAI Responses API (/v1/responses)
 
-    nonisolated private func handleResponsesAPI(req: HTTPRequestData, config: ConfigSnapshot, on connection: NWConnection) {
+    nonisolated private func handleResponsesAPI(req: HTTPRequestData, config: ServerConfigSnapshot, on connection: NWConnection) {
         guard let json = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
             sendJSONResponse(on: connection, status: "400 Bad Request", object: ["error": ["message": "Invalid JSON body"]])
             return
@@ -734,7 +760,6 @@ final class LANServerManager: ObservableObject {
                                           topP: topP,
                                           thinkMode: effectiveThink,
                                           stream: stream,
-                                          config: config,
                                           on: connection)
         }
     }
@@ -746,9 +771,8 @@ final class LANServerManager: ObservableObject {
                                                       topP: Float,
                                                       thinkMode: ServerThinkMode,
                                                       stream: Bool,
-                                                      config: ConfigSnapshot,
                                                       on connection: NWConnection) {
-        if let blockMsg = ensureBackendReadyForCurrentAppState(config: config) {
+        if let blockMsg = checkForegroundMetalAvailable() {
             sendJSONResponse(on: connection, status: "503 Service Unavailable", object: ["error": ["message": blockMsg, "type": "server_error"]])
             return
         }
@@ -999,14 +1023,14 @@ final class LANServerManager: ObservableObject {
             "x_itx_metrics": [
                 "summary": result.timing.summary,
                 "think_budget_triggered": result.thinkBudgetTriggered,
-                "backend": engine.loadedGPULayers > 0 ? "metal" : "cpu",
+                "backend": "metal",
             ],
         ]
     }
 
     // MARK: - OpenAI Chat Completions API (/v1/chat/completions)
 
-    nonisolated private func handleChatCompletionsAPI(req: HTTPRequestData, config: ConfigSnapshot, on connection: NWConnection) {
+    nonisolated private func handleChatCompletionsAPI(req: HTTPRequestData, config: ServerConfigSnapshot, on connection: NWConnection) {
         guard let json = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
             sendJSONResponse(on: connection, status: "400 Bad Request", object: ["error": ["message": "Invalid JSON body"]])
             return
@@ -1042,7 +1066,6 @@ final class LANServerManager: ObservableObject {
                                                 topP: topP,
                                                 thinkMode: effectiveThink,
                                                 stream: stream,
-                                                config: config,
                                                 on: connection)
         }
     }
@@ -1054,9 +1077,8 @@ final class LANServerManager: ObservableObject {
                                                             topP: Float,
                                                             thinkMode: ServerThinkMode,
                                                             stream: Bool,
-                                                            config: ConfigSnapshot,
                                                             on connection: NWConnection) {
-        if let blockMsg = ensureBackendReadyForCurrentAppState(config: config) {
+        if let blockMsg = checkForegroundMetalAvailable() {
             sendJSONResponse(on: connection, status: "503 Service Unavailable", object: ["error": ["message": blockMsg, "type": "server_error"]])
             return
         }
@@ -1194,50 +1216,14 @@ final class LANServerManager: ObservableObject {
         }
     }
 
-    // MARK: - 锁屏与前后台后端协同
+    // MARK: - 前台 Metal 安全门控
 
-    /// 在推理前确保当前引擎后端与 App 前后台状态兼容（防止 iOS 后台提交 Metal GPU 触发系统强杀）。
-    /// 返回 nil 表示可继续推理；返回字符串表示拒绝原因（返回 HTTP 503）。
-    nonisolated private func ensureBackendReadyForCurrentAppState(config: ConfigSnapshot) -> String? {
-        stateLock.lock()
-        let inBackground = bgFlag
-        stateLock.unlock()
-
-        switch config.backendMode {
-        case .cpuLockScreen:
-            // 纯 CPU 模式：前后台与锁屏均可安全运行
-            return nil
-
-        case .metalForeground:
-            if inBackground {
-                return "iPad 当前处于锁屏/后台，iOS 系统禁止后台提交 Metal GPU 推理。请在 App 设置中改用「纯 CPU（真锁屏后台可用）」或「自动切换」，或在前台开启「OLED 防烧屏纯黑挂机」。"
-            }
-            return nil
-
-        case .autoFallbackCPU:
-            if inBackground && engine.loadedGPULayers > 0 {
-                do {
-                    try engine.load(modelPath: config.modelPath, nCtx: config.contextLength, nGpuLayers: 0)
-                    Task { @MainActor [weak self] in
-                        self?.activeBackendLabel = "CPU（锁屏自动切换）"
-                        self?.appendLog("检测到锁屏后台请求，已自动切换为 CPU 推理")
-                    }
-                } catch {
-                    return "后台自动切换 CPU 模型失败：\(error.localizedDescription)"
-                }
-            } else if !inBackground && engine.loadedGPULayers == 0 && LlamaTranslator.recommendedGPULayers > 0 {
-                do {
-                    try engine.load(modelPath: config.modelPath, nCtx: config.contextLength, nGpuLayers: LlamaTranslator.recommendedGPULayers)
-                    Task { @MainActor [weak self] in
-                        self?.activeBackendLabel = "Metal GPU"
-                        self?.appendLog("已返回前台，自动恢复 Metal GPU 推理")
-                    }
-                } catch {
-                    // 恢复 Metal 失败时继续用 CPU 兜底，不中断服务
-                }
-            }
-            return nil
+    /// iOS 禁止后台/锁屏状态提交 Metal GPU 指令。若 App 处于后台，直接返回 503 提示而非触发系统强杀。
+    nonisolated private func checkForegroundMetalAvailable() -> String? {
+        if sharedState.snapshot().inBackground {
+            return "iPad 当前处于锁屏/后台，iOS 系统禁止后台提交 Metal GPU 推理。请保持 App 在前台并开启「实验功能 → 全黑防烧屏模式」挂机。"
         }
+        return nil
     }
 
     // MARK: - Prompt 拼装（支持任意 GGUF + Low Think）
@@ -1247,7 +1233,6 @@ final class LANServerManager: ObservableObject {
         if let formatted = engine.formatChat(messages: messages, addAssistant: true), !formatted.isEmpty {
             base = formatted
         } else {
-            // 通用 ChatML 回退（Qwen2.5 / Qwen3 / Qwen3.5 / Index-Translate 均兼容）
             var parts: [String] = []
             for msg in messages {
                 parts.append("<|im_start|>\(msg.role)\n\(msg.content)<|im_end|>\n")
@@ -1256,7 +1241,6 @@ final class LANServerManager: ObservableObject {
             base = parts.joined()
         }
 
-        // 若模板本身已经带了 <think>，直接按状态判断
         if base.hasSuffix("<think>\n") || base.hasSuffix("<think>") {
             if !thinkMode.enablesThinking {
                 return (base + "\n</think>\n\n", false)
@@ -1264,7 +1248,6 @@ final class LANServerManager: ObservableObject {
             return (base, true)
         }
 
-        // 对 ChatML / Qwen 风格模板注入显式思考开关（开启 low/medium/high think 或关闭思考）
         let isChatML = base.contains("<|im_start|>")
         if isChatML {
             if thinkMode.enablesThinking {
@@ -1274,7 +1257,6 @@ final class LANServerManager: ObservableObject {
             }
         }
 
-        // 非 ChatML 模型（如 Llama 3 / Gemma / Mistral）：保持原模板，不强行拼 <think>
         return (base, false)
     }
 
@@ -1383,7 +1365,6 @@ private final class ThinkStreamSplitter {
                     inThink = false
                     continue
                 }
-                // 留出最多 8 字节尾巴，防止 "</think>" 被跨 token 拆开
                 let keep = min(buffer.count, 8)
                 if buffer.count > keep {
                     let cutIdx = buffer.index(buffer.endIndex, offsetBy: -keep)

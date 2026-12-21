@@ -3,8 +3,8 @@
 //  ITXTranslate
 //
 //  ⓘ →「实验功能」二级页面：
-//  1. 局域网 llama.cpp HTTP 服务（Responses API / Chat Completions / 任意 GGUF / Low Think）
-//  2. iPad Tandem OLED 防烧屏纯黑挂机控制
+//  1. 局域网 llama.cpp HTTP 服务（Responses API / Chat Completions / 任意 4B·8B GGUF / Low Think / 最大 64K 上下文）
+//  2. iPad Tandem OLED 全黑防烧屏挂机（持续平滑滚动浅白字提示双击退出，保持前台满血 Metal GPU）
 //  3. 长程任务与锁屏可实现性探测（热状态 / 剩余 Jetsam 内存 / 锁屏心跳探针）
 //
 
@@ -22,15 +22,14 @@ struct ExperimentalServerView: View {
     @State private var showFileImporter: Bool = false
     @State private var copiedTag: String = ""
 
-    private let contextChoices: [Int32] = [2048, 4096, 8192]
     private let maxOutChoices: [Int32] = [512, 1024, 2048, 4096]
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 serverControlCard
+                burnInGuardCard
                 modelSelectionCard
-                lockScreenAndBurnInCard
                 longRunProbeCard
                 if !server.recentLogs.isEmpty {
                     serverLogCard
@@ -73,7 +72,7 @@ struct ExperimentalServerView: View {
                     .font(.system(size: 17, weight: .semibold))
                 Spacer()
                 if server.isRunning {
-                    Text(server.activeBackendLabel)
+                    Text("Metal GPU · \(server.activeContextLength / 1024)K")
                         .font(.system(size: 12, weight: .semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -82,7 +81,7 @@ struct ExperimentalServerView: View {
                 }
             }
 
-            Text("开启后同一 Wi-Fi 下的电脑、手机或脚本可直接调用 OpenAI Responses API（/v1/responses）与 Chat Completions（/v1/chat/completions）。")
+            Text("开启后同一 Wi-Fi 下的电脑、手机或脚本可直接调用 OpenAI Responses API（/v1/responses）与 Chat Completions（/v1/chat/completions），全程走 M5 Metal GPU。")
                 .font(.system(size: 13))
                 .foregroundStyle(Color.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -94,36 +93,34 @@ struct ExperimentalServerView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 12) {
-                Button {
-                    if server.isRunning {
-                        server.stopServer()
-                    } else {
-                        Task { @MainActor in
-                            await server.startServer()
-                        }
+            Button {
+                if server.isRunning {
+                    server.stopServer()
+                } else {
+                    Task { @MainActor in
+                        await server.startServer()
                     }
-                } label: {
-                    HStack(spacing: 8) {
-                        if server.isStarting {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(Color.white)
-                        } else {
-                            Image(systemName: server.isRunning ? "stop.fill" : "play.fill")
-                        }
-                        Text(server.isStarting ? "启动中…" : (server.isRunning ? "停止局域网服务" : "启动局域网服务"))
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(server.isRunning ? Color.red : Color.accentColor))
-                    .foregroundStyle(Color.white)
                 }
-                .buttonStyle(.plain)
-                .disabled(server.isStarting || model.isListening || model.isDownloading)
+            } label: {
+                HStack(spacing: 8) {
+                    if server.isStarting {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(Color.white)
+                    } else {
+                        Image(systemName: server.isRunning ? "stop.fill" : "play.fill")
+                    }
+                    Text(server.isStarting ? "启动中…" : (server.isRunning ? "停止局域网服务" : "启动局域网服务"))
+                        .font(.system(size: 15, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(server.isRunning ? Color.red : Color.accentColor))
+                .foregroundStyle(Color.white)
             }
+            .buttonStyle(.plain)
+            .disabled(server.isStarting || model.isListening || model.isDownloading)
 
             if server.isRunning {
                 VStack(alignment: .leading, spacing: 8) {
@@ -189,7 +186,56 @@ struct ExperimentalServerView: View {
         .background(cardBackground)
     }
 
-    // MARK: - 2. 模型、Low Think 与端口配置
+    // MARK: - 2. 全黑防烧屏模式（替代锁屏，保持满血 Metal）
+
+    private var burnInGuardCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("全黑防烧屏模式（替代锁屏挂机）")
+                .font(.system(size: 16, weight: .semibold))
+
+            Text("iPadOS 禁止在真正锁屏/后台提交 Metal GPU 指令。开启全黑防烧屏模式后，App 保持前台满血 Metal 加速，Tandem OLED 纯黑像素完全熄灭，画面仅显示较浅色白字「双击屏幕任意位置退出」与状态信息并持续平滑滚动，避免长时间挂机烧屏。")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle("启动局域网服务时自动进入全黑防烧屏模式", isOn: $server.autoEnterBurnInOnStart)
+                .font(.system(size: 14))
+                .onChange(of: server.autoEnterBurnInOnStart) { _, _ in
+                    server.savePreferences()
+                }
+
+            Toggle("进入全黑模式时自动将屏幕亮度调至最低（退出恢复）", isOn: $model.burnInDimBrightness)
+                .font(.system(size: 14))
+
+            Toggle(isOn: $server.enableBackgroundAudioKeepAlive) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("静音音频保活（防止短时切后台断连）")
+                        .font(.system(size: 14))
+                    Text("维持零振幅静音流保持 TCP 监听活跃（不影响其他 App 播放）；推理仍需前台 Metal。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+            .disabled(server.isRunning || server.isStarting)
+
+            Button {
+                model.enterBurnInGuard()
+            } label: {
+                Label("立即开启全黑防烧屏模式（双击退出）", systemImage: "moon.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.black))
+                    .foregroundStyle(Color.white)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(16)
+        .background(cardBackground)
+    }
+
+    // MARK: - 3. 模型、64K 以内上下文与 Low Think 配置
 
     private var modelSelectionCard: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -248,7 +294,8 @@ struct ExperimentalServerView: View {
                 }
 
                 if let selectedEntry = model.models.first(where: { $0.name == server.selectedModelName }) {
-                    let assessment = diagnostics.memoryAssessment(forModelBytes: selectedEntry.sizeBytes)
+                    let assessment = diagnostics.memoryAssessment(forModelBytes: selectedEntry.sizeBytes,
+                                                                  contextLength: server.contextLength)
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: assessment.level == "高风险" ? "exclamationmark.triangle.fill" : "memorychip")
                             .foregroundStyle(assessment.level == "高风险" ? Color.orange : Color.secondary)
@@ -262,6 +309,67 @@ struct ExperimentalServerView: View {
             }
 
             Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("上下文长度（n_ctx，上限 64K）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.secondary)
+                    Spacer()
+                    Text("\(server.contextLength) tok")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.primary)
+                }
+
+                HStack(spacing: 6) {
+                    ForEach(LANServerManager.contextPresets, id: \.value) { preset in
+                        let selected = (server.contextLength == preset.value)
+                        Button {
+                            server.selectContextLength(preset.value)
+                        } label: {
+                            Text(preset.label)
+                                .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(selected ? Color.accentColor : Color(.tertiarySystemBackground)))
+                                .foregroundStyle(selected ? Color.white : Color.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(server.isRunning || server.isStarting)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text("自定义：")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.secondary)
+                    TextField("2048–65536 或如 12k", text: $server.customContextText)
+                        .keyboardType(.asciiCapable)
+                        .font(.system(size: 13, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color(.tertiarySystemBackground)))
+                        .disabled(server.isRunning || server.isStarting)
+                        .onSubmit {
+                            server.applyCustomContextText()
+                        }
+                    Button("应用") {
+                        server.applyCustomContextText()
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                    .disabled(server.isRunning || server.isStarting)
+                }
+
+                Text("iPad 推荐 8K（8192）或 16K（16384），兼顾速度与 KV Cache 内存；长文档可设至 32K–64K（65536 上限，8B 模型开 64K 对 16 GB 内存仍较吃紧，建议按上方内存评估调整）。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("默认思考模式（Low Think 预算）")
@@ -282,35 +390,18 @@ struct ExperimentalServerView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("上下文（n_ctx）")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.secondary)
-                    Picker("上下文", selection: $server.contextLength) {
-                        ForEach(contextChoices, id: \.self) { val in
-                            Text("\(val)").tag(val)
-                        }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("默认最大输出")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.secondary)
+                Picker("最大输出", selection: $server.defaultMaxOutputTokens) {
+                    ForEach(maxOutChoices, id: \.self) { val in
+                        Text("\(val)").tag(val)
                     }
-                    .pickerStyle(.segmented)
-                    .disabled(server.isRunning || server.isStarting)
                 }
-            }
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("默认最大输出")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.secondary)
-                    Picker("最大输出", selection: $server.defaultMaxOutputTokens) {
-                        ForEach(maxOutChoices, id: \.self) { val in
-                            Text("\(val)").tag(val)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: server.defaultMaxOutputTokens) { _, _ in
-                        server.updateLiveSettingsIfRunning()
-                    }
+                .pickerStyle(.segmented)
+                .onChange(of: server.defaultMaxOutputTokens) { _, _ in
+                    server.updateLiveSettingsIfRunning()
                 }
             }
 
@@ -350,101 +441,12 @@ struct ExperimentalServerView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("启动服务时释放翻译模型（推荐 4B/8B 开启）")
                         .font(.system(size: 14, weight: .medium))
-                    Text("腾出 1.3–2 GB 内存给大模型，停止服务后自动恢复翻译模型。")
+                    Text("腾出 1.3–2 GB 内存给大模型与长上下文 KV Cache，停止服务后自动恢复翻译模型。")
                         .font(.system(size: 12))
                         .foregroundStyle(Color.secondary)
                 }
             }
             .disabled(server.isRunning || server.isStarting)
-        }
-        .padding(16)
-        .background(cardBackground)
-    }
-
-    // MARK: - 3. 锁屏保活与 OLED 防烧屏
-
-    private var lockScreenAndBurnInCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("锁屏运行策略与 OLED 防烧屏")
-                .font(.system(size: 16, weight: .semibold))
-
-            Toggle(isOn: $server.enableBackgroundAudioKeepAlive) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("静音音频后台保活（锁屏不断网）")
-                        .font(.system(size: 14, weight: .medium))
-                    Text("利用后台音频权限维持极低开销零振幅静音流，避免锁屏后系统挂起 TCP 监听（不影响其他 App 播放）。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .disabled(server.isRunning || server.isStarting)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("推理后端策略（应对 iOS 后台 Metal 限制）")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.secondary)
-
-                ForEach(ServerBackendMode.allCases) { mode in
-                    let selected = (server.backendMode == mode)
-                    Button {
-                        server.backendMode = mode
-                        server.updateLiveSettingsIfRunning()
-                    } label: {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                                .padding(.top, 2)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(mode.title)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(Color.primary)
-                                Text(mode.subtitle)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(selected
-                                  ? Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.10)
-                                  : Color(.tertiarySystemBackground)))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 10) {
-                Text("iPad Tandem OLED 防烧屏纯黑挂机")
-                    .font(.system(size: 14, weight: .semibold))
-                Text("OLED 屏幕上纯黑像素完全不发光。开启后保持前台满血 Metal GPU 推理，同时全屏纯黑 + 降低亮度 + 60 秒微像素漂移，避免长时间聆听或挂机烧屏。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Toggle("进入时自动将屏幕亮度调至最低（退出自动恢复）", isOn: $model.burnInDimBrightness)
-                    .font(.system(size: 13))
-
-                Toggle("全黑无字模式（100% 像素熄灭，双击屏幕唤醒）", isOn: $model.burnInPureBlackZeroPixels)
-                    .font(.system(size: 13))
-
-                Button {
-                    model.enterBurnInGuard()
-                } label: {
-                    Label("立即进入 OLED 防烧屏纯黑模式", systemImage: "moon.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.black))
-                        .foregroundStyle(Color.white)
-                }
-                .buttonStyle(.plain)
-            }
         }
         .padding(16)
         .background(cardBackground)
