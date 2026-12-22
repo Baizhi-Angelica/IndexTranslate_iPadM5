@@ -22,7 +22,7 @@ struct ExperimentalServerView: View {
     @State private var showFileImporter: Bool = false
     @State private var copiedTag: String = ""
 
-    private let maxOutChoices: [Int32] = [512, 1024, 2048, 4096]
+    private let maxOutChoices: [Int32] = [512, 1024, 2048, 4096, 8192, 16384, 32768]
 
     var body: some View {
         ScrollView {
@@ -46,6 +46,7 @@ struct ExperimentalServerView: View {
                                             currentTranslatorModel: model.currentModelName)
             diagnostics.startTelemetryTimer()
         }
+        .onChange(of: server.isRunning) { _, _ in diagnostics.refreshHardwareTelemetry() }
         .onDisappear { diagnostics.stopTelemetryTimer() }
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [UTType.data],
@@ -205,7 +206,7 @@ struct ExperimentalServerView: View {
                     server.savePreferences()
                 }
 
-            Toggle("进入全黑模式时自动将屏幕亮度调至最低（退出恢复）", isOn: $model.burnInDimBrightness)
+            Toggle("黑屏时将亮度限制在 20% 以内（退出恢复）", isOn: $model.burnInDimBrightness)
                 .font(.system(size: 14))
 
             Button {
@@ -285,21 +286,24 @@ struct ExperimentalServerView: View {
                         .disabled(server.isBusy || model.isImportingServerModel)
                     }
                 }
+            }
 
-                if let selectedEntry = server.availableModels.first(where: { $0.name == server.selectedModelName }) {
-                    let assessment = diagnostics.memoryAssessment(forModelBytes: selectedEntry.sizeBytes,
-                                                                  contextLength: server.contextLength)
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: assessment.level == "高风险" ? "exclamationmark.triangle.fill" : "memorychip")
-                            .foregroundStyle(assessment.level == "高风险" ? Color.orange : Color.secondary)
-                            .padding(.top, 2)
-                        Text("内存评估（\(assessment.level)）：\(assessment.detail)")
-                            .font(.system(size: 12))
-                            .foregroundStyle(assessment.level == "高风险" ? Color.orange : Color.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+            Group {
+                if server.isRunning && server.beforeLoadMiB > 0 {
+                    Text("进程内存余量 · 加载前 \(server.beforeLoadMiB) MiB → 当前 \(diagnostics.availableMemoryText)")
+                } else {
+                    Text("当前进程内存余量 · \(diagnostics.availableMemoryText)")
                 }
             }
+            .font(.footnote.monospacedDigit())
+            .foregroundStyle(.secondary)
+
+            Toggle("Q8_0 KV 缓存 + Flash Attention", isOn: $server.useQ8KV)
+                .disabled(server.isBusy)
+                .onChange(of: server.useQ8KV) { _, _ in server.savePreferences() }
+            Text("仅用于局域网服务。量化可减少长上下文的缓存占用，效果因模型而异。关闭后使用 FP16 缓存，Flash Attention 由引擎自动选择。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
 
             Divider()
 
@@ -358,7 +362,7 @@ struct ExperimentalServerView: View {
                     .disabled(server.isBusy || model.isImportingServerModel)
                 }
 
-                Text("iPad 推荐 8K（8192）或 16K（16384），兼顾速度与 KV Cache 内存；长文档可设至 32K–64K（65536 上限，8B 模型开 64K 对 16 GB 内存仍较吃紧，建议按上方内存评估调整）。")
+                Text("输入和输出共用上下文。建议从 8K 或 16K 开始，加载后观察进程内存余量，再逐步提高到 32K 或 64K。大模型配合长上下文可能导致内存不足。")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -377,7 +381,7 @@ struct ExperimentalServerView: View {
                 .onChange(of: server.thinkMode) { _, _ in
                     server.updateLiveSettingsIfRunning()
                 }
-                Text("Low Think 在 C 层限制思考不超过 256 token，到上限自动注入 </think> 转入最终回答；请求体里也可通过 reasoning.effort 逐次覆盖。")
+                Text("Low / Medium 最多用一半输出预算思考，上限分别为 256 / 1024 token。请求上限不超过 32 时直接回答。翻译可选 Off。")
                     .font(.system(size: 12))
                     .foregroundStyle(Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -392,10 +396,13 @@ struct ExperimentalServerView: View {
                         Text("\(val)").tag(val)
                     }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
                 .onChange(of: server.defaultMaxOutputTokens) { _, _ in
                     server.updateLiveSettingsIfRunning()
                 }
+                Text("当前默认上限 \(min(server.defaultMaxOutputTokens, server.contextLength - 64)) token。客户端可覆盖，实际输出还受输入长度限制。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 12) {
@@ -462,7 +469,7 @@ struct ExperimentalServerView: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("剩余可用内存")
+                    Text("当前进程内存余量")
                         .font(.system(size: 11))
                         .foregroundStyle(Color.secondary)
                     Text(diagnostics.availableMemoryText)

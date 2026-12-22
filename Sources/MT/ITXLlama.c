@@ -114,7 +114,8 @@ static void itx_backend_init_once(void) {
 itx_context *itx_load(const char *model_path,
                       int32_t n_threads,
                       int32_t n_ctx,
-                      int32_t n_gpu_layers) {
+                      int32_t n_gpu_layers,
+                      int32_t q8_kv) {
     if (model_path == NULL) {
         return NULL;
     }
@@ -134,6 +135,12 @@ itx_context *itx_load(const char *model_path,
     cparams.n_threads       = n_threads;
     cparams.n_threads_batch = n_threads;
     cparams.no_perf         = true;
+    // 仅局域网服务可显式开启。主翻译器沿用 llama.cpp 的默认参数。
+    if (q8_kv) {
+        cparams.type_k = GGML_TYPE_Q8_0;
+        cparams.type_v = GGML_TYPE_Q8_0;
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    }
 
     struct llama_context *ctx = llama_init_from_model(model, cparams);
     if (ctx == NULL) {
@@ -489,7 +496,10 @@ int32_t itx_generate_stream(itx_context *handle,
     const int64_t t_gen_start = llama_time_us();
 
     bool in_think = (params->initially_thinking != 0);
-    const int32_t think_budget = params->think_budget_tokens;
+    // 以扣除 prompt 后的真实可用输出为准。Low / Medium 最多消耗一半，给正文留空间。
+    const int32_t requested_budget = params->think_budget_tokens;
+    const int32_t half = max_tokens > 1 ? max_tokens / 2 : 1;
+    const int32_t think_budget = requested_budget > half ? half : requested_budget;
     int32_t think_tokens = 0;
     bool budget_triggered = false;
     bool aborted = false;

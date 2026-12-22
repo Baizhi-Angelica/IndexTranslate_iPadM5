@@ -219,7 +219,7 @@ final class LlamaTranslator: @unchecked Sendable {
     // MARK: - 加载 / 卸载
 
     /// 加载 GGUF（翻译主路径默认参数：nCtx = 2048，真机全量 Metal offload）。
-    func load(modelPath: String, nCtx: Int32 = 2048) throws {
+    func load(modelPath: String, nCtx: Int32 = 2048, q8KV: Bool = false) throws {
         workLock.lock()
         defer { workLock.unlock() }
 
@@ -242,7 +242,7 @@ final class LlamaTranslator: @unchecked Sendable {
 
         let loadedHandle: OpaquePointer? = modelPath.withCString {
             (pathPointer: UnsafePointer<CChar>) -> OpaquePointer? in
-            return itx_load(pathPointer, threads, nCtx, effectiveGPU)
+            return itx_load(pathPointer, threads, nCtx, effectiveGPU, q8KV ? 1 : 0)
         }
         guard let newHandle: OpaquePointer = loadedHandle else {
             lock.lock()

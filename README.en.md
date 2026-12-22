@@ -9,7 +9,7 @@
 ![model](https://img.shields.io/badge/model-Apache--2.0-blue)
 ![runtime](https://img.shields.io/badge/runtime-llama.cpp-orange)
 ![ui](https://img.shields.io/badge/ui-SwiftUI-purple)
-![release](https://img.shields.io/badge/release-v1.3.0-brightgreen)
+![release](https://img.shields.io/badge/release-v1.4.0-brightgreen)
 
 <img src="docs/images/translation.jpg" width="32%"> <img src="docs/images/listening.jpg" width="32%"> <img src="docs/images/model-picker.jpg" width="32%">
 
@@ -28,6 +28,14 @@ A local speech translator for **iPadOS 26**. Microphone → Apple `SpeechAnalyze
 Audio and text never leave the device. No cloud service, and no Mac needed to build or install: builds run on GitHub Actions, and the app is sideloaded from Windows with Sideloadly.
 
 The model is [IndexTeam / bilibili's Index-Translate-2B](https://huggingface.co/IndexTeam/Index-Translate-2B) (Apache-2.0). **This repository does not distribute model weights.** The app fetches the official GGUF only when you tap download, or reads a `.gguf` file you put on the device yourself.
+
+## v1.4.0 experimental LAN server
+
+Open ⓘ → 实验功能, choose a model and context size, start the server and copy its URL. Keep the app in the foreground. Double-tap to exit the optional black screen. By default, the server unloads the translator and restores it on stop. Import server-only GGUF files in this panel or place them under `Documents/ServerModels`.
+
+- The server defaults to Q8_0 KV and Flash Attention. Stop it and turn the switch off for FP16 KV with automatic attention selection. Context is capped at 65,536 tokens and depends on available memory. Regular translation retains its original settings.
+- `GET /health` reports process memory headroom in MiB before loading and at query time. The difference includes other changes in memory use.
+- Use `GET /v1/models`, `POST /v1/responses` or `POST /v1/chat/completions` for text. Low and Medium spend up to half the available output budget on thinking, capped at 256 and 1,024 tokens respectively. Both skip thinking for requests capped at 32 tokens or fewer. For translation, set `reasoning.effort` (Responses) or `reasoning_effort` (Chat Completions) to `none`.
 
 ## Features
 
@@ -53,7 +61,7 @@ The model is [IndexTeam / bilibili's Index-Translate-2B](https://huggingface.co/
 
 > Full walkthrough (with troubleshooting): **[docs/INSTALL-IPAD.md](docs/INSTALL-IPAD.md)**.
 
-1. **Get the ipa** from [Releases](https://github.com/Baizhi-Angelica/IndexTranslate_iPadM5/releases) — latest is `index-translate-v1.3.0-unsigned.ipa`. It is **unsigned** — you re-sign it with your own Apple ID in the next step.
+1. **Get the ipa** from [Releases](https://github.com/Baizhi-Angelica/IndexTranslate_iPadM5/releases) — latest is `index-translate-v1.4.0-unsigned.ipa`. It is **unsigned** — you re-sign it with your own Apple ID in the next step.
 2. **Install**: on Windows install [iTunes](https://www.apple.com/itunes/download/win64) (or [iCloud for Windows](https://support.apple.com/downloads)) from Apple for the device drivers, then [Sideloadly](https://sideloadly.io/). Connect the iPad, enter your Apple ID, drop the ipa in, press Start. Enable **Settings → Privacy & Security → Developer Mode** on the iPad once and reboot.
 3. **Add a model**: either tap "Download Q4_K_M / Q8_0" inside the app (**ModelScope / China CDN first**, falls back to `hf-mirror.com` then `huggingface.co`), or download it manually from the [ModelScope model page](https://www.modelscope.cn/models/IndexTeam/Index-Translate-2B-GGUF) in Safari and move the `.gguf` into **Files → On My iPad → index-translate**.
 4. **Grant microphone access and talk**: pick input and output language, tap the microphone, say one sentence.

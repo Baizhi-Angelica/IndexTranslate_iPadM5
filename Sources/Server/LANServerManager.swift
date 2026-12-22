@@ -55,6 +55,12 @@ enum ServerThinkMode: String, CaseIterable, Identifiable {
         }
     }
 
+    func forOutputLimit(_ limit: Int32) -> ServerThinkMode {
+        // 极短请求没有足够空间容纳思考与闭合标记，直接生成正文。High 仍尊重显式选择。
+        if limit <= 32 && (self == .low || self == .medium) { return .off }
+        return self
+    }
+
     var enablesThinking: Bool {
         return self != .off
     }
@@ -77,6 +83,8 @@ enum ServerThinkMode: String, CaseIterable, Identifiable {
 
 private struct ServerConfigSnapshot: Sendable {
     let sessionID: UUID
+    let q8KV: Bool
+    let beforeLoadMiB: Int
     let modelPath: String
     let modelName: String
     let contextLength: Int32
@@ -101,6 +109,8 @@ private final class ServerSharedState: @unchecked Sendable {
         if let old = config {
             config = ServerConfigSnapshot(
                 sessionID: old.sessionID,
+                q8KV: old.q8KV,
+                beforeLoadMiB: old.beforeLoadMiB,
                 modelPath: old.modelPath,
                 modelName: old.modelName,
                 contextLength: old.contextLength,
@@ -151,6 +161,8 @@ final class LANServerManager: ObservableObject {
     @Published var defaultMaxOutputTokens: Int32 = 1024
     @Published var thinkMode: ServerThinkMode = .low
     @Published var apiKey: String = ""
+    @Published var useQ8KV = true
+    @Published private(set) var beforeLoadMiB = 0
     @Published var autoEnterBurnInOnStart: Bool = false
     @Published var unloadTranslatorWhenSeparateModel: Bool = true
 
@@ -193,6 +205,7 @@ final class LANServerManager: ObservableObject {
         static let maxOut       = "itx.lanserver.maxOut"
         static let thinkMode    = "itx.lanserver.thinkMode"
         static let apiKey       = "itx.lanserver.apiKey"
+        static let q8KV         = "itx.lanserver.q8KV"
         static let autoBurnIn   = "itx.lanserver.autoBurnIn"
         static let unloadMain   = "itx.lanserver.unloadMain"
     }
@@ -275,6 +288,7 @@ final class LANServerManager: ObservableObject {
         d.set(Int(defaultMaxOutputTokens), forKey: DefaultsKey.maxOut)
         d.set(thinkMode.rawValue, forKey: DefaultsKey.thinkMode)
         d.set(apiKey, forKey: DefaultsKey.apiKey)
+        d.set(useQ8KV, forKey: DefaultsKey.q8KV)
         d.set(autoEnterBurnInOnStart, forKey: DefaultsKey.autoBurnIn)
         d.set(unloadTranslatorWhenSeparateModel, forKey: DefaultsKey.unloadMain)
     }
@@ -298,6 +312,7 @@ final class LANServerManager: ObservableObject {
             thinkMode = t
         }
         if let k = d.string(forKey: DefaultsKey.apiKey) { apiKey = k }
+        if let q8 = d.object(forKey: DefaultsKey.q8KV) as? Bool { useQ8KV = q8 }
         if d.object(forKey: DefaultsKey.autoBurnIn) != nil {
             autoEnterBurnInOnStart = d.bool(forKey: DefaultsKey.autoBurnIn)
         }
@@ -348,16 +363,20 @@ final class LANServerManager: ObservableObject {
 
         let modelPath = targetEntry.url.path
         let nCtx = contextLength
+        let q8KV = useQ8KV
+        beforeLoadMiB = Int(LlamaTranslator.availableMemoryBytes / 1_048_576)
         let engineRef = self.engine
 
         do {
             try await Task.detached(priority: .userInitiated) {
-                try engineRef.load(modelPath: modelPath, nCtx: nCtx)
+                try engineRef.load(modelPath: modelPath, nCtx: nCtx, q8KV: q8KV)
             }.value
         } catch {
             isStarting = false
+            beforeLoadMiB = 0
             statusText = "模型加载失败"
             errorMessage = "局域网服务加载模型失败：\(error.localizedDescription)（如上下文设为 32K/64K 导致内存不足，请调低 n_ctx 后重试）"
+            if q8KV { errorMessage += " 如模型不支持量化缓存，请关闭 Q8_0 KV 后重试。" }
             if didPauseMainTranslator {
                 didPauseMainTranslator = false
                 onResumeMainTranslator?()
@@ -367,6 +386,8 @@ final class LANServerManager: ObservableObject {
 
         let snapshot = ServerConfigSnapshot(
             sessionID: UUID(),
+            q8KV: q8KV,
+            beforeLoadMiB: beforeLoadMiB,
             modelPath: modelPath,
             modelName: targetEntry.name,
             contextLength: nCtx,
@@ -442,6 +463,7 @@ final class LANServerManager: ObservableObject {
         activeModelName = ""
         activeModelDescription = ""
         activeContextLength = 0
+        beforeLoadMiB = 0
         statusText = "正在释放模型…"
 
         let engineRef = self.engine
@@ -664,6 +686,10 @@ final class LANServerManager: ObservableObject {
                 "app_state": snap.inBackground ? "background" : "foreground",
                 "thermal_state": thermal,
                 "available_memory_mb": availMB,
+                "available_memory_before_load_mb": config.beforeLoadMiB,
+                "kv_cache_type": config.q8KV ? "q8_0" : "f16",
+                "flash_attention_mode": config.q8KV ? "enabled" : "auto",
+                "default_max_output_tokens": min(config.defaultMaxOutputTokens, config.contextLength - 64),
             ])
 
         case ("GET", "/v1/models"), ("GET", "/models"):
@@ -754,7 +780,7 @@ final class LANServerManager: ObservableObject {
                                           maxOutputTokens: min(maxOut, config.contextLength - 64),
                                           temperature: temperature,
                                           topP: topP,
-                                          thinkMode: effectiveThink,
+                                          thinkMode: effectiveThink.forOutputLimit(maxOut),
                                           stream: stream,
                                           on: connection)
         }
@@ -1065,7 +1091,7 @@ final class LANServerManager: ObservableObject {
                                                 maxOutputTokens: min(maxOut, config.contextLength - 64),
                                                 temperature: temperature,
                                                 topP: topP,
-                                                thinkMode: effectiveThink,
+                                                thinkMode: effectiveThink.forOutputLimit(maxOut),
                                                 stream: stream,
                                                 on: connection)
         }

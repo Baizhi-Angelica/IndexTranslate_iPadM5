@@ -46,7 +46,8 @@ typedef int32_t (*itx_token_callback)(const char *piece, int32_t piece_len, void
 itx_context *itx_load(const char *model_path,
                       int32_t n_threads,
                       int32_t n_ctx,
-                      int32_t n_gpu_layers);
+                      int32_t n_gpu_layers,
+                      int32_t q8_kv);
 
 void itx_free(itx_context *ctx);
 
