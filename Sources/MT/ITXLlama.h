@@ -42,7 +42,7 @@ typedef struct itx_gen_params {
 typedef int32_t (*itx_token_callback)(const char *piece, int32_t piece_len, void *user_data);
 
 /// 加载 GGUF 并建好 context。失败返回 NULL。
-/// n_gpu_layers: 设备上用 999（全部 offload 到 Metal），CPU-only 或模拟器用 0。
+/// n_gpu_layers: 设备上用 999（全部 offload 到 Metal），模拟器用 0。
 itx_context *itx_load(const char *model_path,
                       int32_t n_threads,
                       int32_t n_ctx,
@@ -69,9 +69,11 @@ int32_t itx_format_chat(itx_context *ctx,
                         char *out,
                         int32_t out_cap);
 
+void itx_pause_translation(int32_t paused);
+
 /// 一次性生成（翻译主路径使用，保持向后兼容）。
 /// out 会写入以 \0 结尾的 UTF-8 文本，返回写入字节数（不含 \0），负数表示失败：
-///   -1 参数错 / -2 tokenize 失败 / -3 prompt 超出 context / -4 decode 失败
+///   -1 参数错 / -2 tokenize 失败 / -3 prompt 超出 context / -4 decode 失败 / -6 切后台暂停
 int32_t itx_generate(itx_context *ctx,
                      const char *prompt,
                      int32_t max_tokens,

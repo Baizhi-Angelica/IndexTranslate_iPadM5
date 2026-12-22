@@ -198,9 +198,8 @@ final class LlamaTranslator: @unchecked Sendable {
 
     var modelSizeBytes: UInt64 {
         lock.lock()
-        let currentHandle: OpaquePointer? = handle
-        lock.unlock()
-        guard let ctx = currentHandle else { return 0 }
+        defer { lock.unlock() }
+        guard let ctx = handle else { return 0 }
         return itx_model_size_bytes(ctx)
     }
 
@@ -220,22 +219,12 @@ final class LlamaTranslator: @unchecked Sendable {
     // MARK: - 加载 / 卸载
 
     /// 加载 GGUF（翻译主路径默认参数：nCtx = 2048，真机全量 Metal offload）。
-    func load(modelPath: String) throws {
-        try load(modelPath: modelPath, nCtx: 2048, nGpuLayers: LlamaTranslator.recommendedGPULayers)
-    }
-
-    /// 加载 GGUF（可自定义上下文长度和 GPU offload 层数；nGpuLayers = 0 即纯 CPU，锁屏后台可用）。
-    func load(modelPath: String, nCtx: Int32, nGpuLayers: Int32) throws {
+    func load(modelPath: String, nCtx: Int32 = 2048) throws {
         workLock.lock()
         defer { workLock.unlock() }
 
         let threads: Int32 = LlamaTranslator.recommendedThreadCount
-        let effectiveGPU: Int32
-        #if targetEnvironment(simulator)
-        effectiveGPU = 0
-        #else
-        effectiveGPU = nGpuLayers
-        #endif
+        let effectiveGPU = Self.recommendedGPULayers
 
         // 若已经加载旧模型，先释放旧模型再加载新模型，避免 4B/8B 切换时峰值内存翻倍导致 Jetsam OOM。
         lock.lock()
@@ -305,6 +294,7 @@ final class LlamaTranslator: @unchecked Sendable {
                                 Int32(outputBuffer.count),
                                 &stats)
         }
+        if written == -6 { throw CancellationError() }
         guard written >= 0 else {
             throw LlamaError.generateFailed(code: written)
         }

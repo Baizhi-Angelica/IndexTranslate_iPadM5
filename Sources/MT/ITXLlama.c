@@ -8,6 +8,7 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,8 +88,11 @@ int32_t itx_set_log_path(const char *path) {
 }
 
 const char *itx_last_log(void) {
-    // 返回静态缓冲快照指针；调用方在 Swift 侧立刻拷贝成 String。
-    return g_log_buf;
+    static _Thread_local char snapshot[ITX_LOG_CAP];
+    pthread_mutex_lock(&g_log_mutex);
+    memcpy(snapshot, g_log_buf, g_log_len + 1);
+    pthread_mutex_unlock(&g_log_mutex);
+    return snapshot;
 }
 
 void itx_clear_log(void) {
@@ -262,6 +266,13 @@ static int32_t itx_ensure_tokens(itx_context *handle, int32_t need) {
     return 0;
 }
 
+// 已提交的批次结束后，不再提交下一批 Metal 工作。
+static atomic_bool translation_paused = false;
+
+void itx_pause_translation(int32_t paused) {
+    atomic_store(&translation_paused, paused != 0);
+}
+
 int32_t itx_generate(itx_context *handle,
                      const char *prompt,
                      int32_t max_tokens,
@@ -307,6 +318,7 @@ int32_t itx_generate(itx_context *handle,
         }
     }
 
+    if (atomic_load(&translation_paused)) return -6;
     // 每次翻译都是独立一句，清空 KV
     llama_memory_clear(llama_get_memory(handle->ctx), true);
 
@@ -319,6 +331,7 @@ int32_t itx_generate(itx_context *handle,
             len = chunk;
         }
         struct llama_batch batch = llama_batch_get_one(handle->tokens + off, len);
+        if (atomic_load(&translation_paused)) return -6;
         if (llama_decode(handle->ctx, batch) != 0) {
             return -4;
         }
@@ -353,8 +366,9 @@ int32_t itx_generate(itx_context *handle,
 
         n_gen++;
         struct llama_batch batch = llama_batch_get_one(&token, 1);
+        if (atomic_load(&translation_paused)) return -6;
         if (llama_decode(handle->ctx, batch) != 0) {
-            break;
+            return -4;
         }
     }
     out[written] = '\0';

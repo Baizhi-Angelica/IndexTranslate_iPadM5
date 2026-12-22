@@ -37,7 +37,7 @@ The model is [IndexTeam / bilibili's Index-Translate-2B](https://huggingface.co/
 | 🌐 | Input: 8 languages, or Auto | Chinese, English, Japanese, Korean, French, German, Spanish, Italian, plus "Auto" (Chinese recognizer by default; the dual-recognizer mode is an experimental switch in the ⓘ panel) |
 | 🗣 | Output: 10 languages | Chinese, English, Japanese, Korean, French, German, Spanish, Italian, **Arabic**, **Russian** (both output only — see Known limitations) |
 | ↔️ | Right-to-left Arabic | Arabic translation lines are right-aligned and laid out RTL (v1.3.0) |
-| 🌙 | Dark mode | Follows the system light / dark appearance (v1.3.0) |
+| 🌙 | Translation screen | Light by default, with a slight shift every minute. Enable system appearance under ⓘ for dark mode. |
 | 🧹 | Speech locale cleanup | System keeps at most 5 reserved ASR locales; one tap in the error banner or ⓘ panel releases non-zh/en locales (v1.3.0) |
 | 🎯 | Translation style | In ⓘ → "Translation style", pick a scene (formal meeting / casual friends / first meeting / asking for help while travelling / small talk) or write your own. It is appended as an instTrans-style 【注意】 constraint; cleared on exit by default, or tick "save for next launch" |
 | 📝 | English terms kept verbatim | Identity glossary hard constraint, so `dining hall` / `deadline` / `API` are not paraphrased |

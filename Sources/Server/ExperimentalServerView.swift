@@ -5,7 +5,7 @@
 //  ⓘ →「实验功能」二级页面：
 //  1. 局域网 llama.cpp HTTP 服务（Responses API / Chat Completions / 任意 4B·8B GGUF / Low Think / 最大 64K 上下文）
 //  2. iPad Tandem OLED 全黑防烧屏挂机（持续平滑滚动浅白字提示双击退出，保持前台满血 Metal GPU）
-//  3. 长程任务与锁屏可实现性探测（热状态 / 剩余 Jetsam 内存 / 锁屏心跳探针）
+//  3. 设备热状态与可用内存
 //
 
 import SwiftUI
@@ -30,7 +30,7 @@ struct ExperimentalServerView: View {
                 serverControlCard
                 burnInGuardCard
                 modelSelectionCard
-                longRunProbeCard
+                deviceStatusCard
                 if !server.recentLogs.isEmpty {
                     serverLogCard
                 }
@@ -194,7 +194,7 @@ struct ExperimentalServerView: View {
             Text("全黑防烧屏模式（替代锁屏挂机）")
                 .font(.system(size: 16, weight: .semibold))
 
-            Text("iPadOS 禁止在真正锁屏/后台提交 Metal GPU 指令。开启全黑防烧屏模式后，App 保持前台满血 Metal 加速，Tandem OLED 纯黑像素完全熄灭，画面仅显示较浅色白字「双击屏幕任意位置退出」与状态信息并持续平滑滚动，避免长时间挂机烧屏。")
+            Text("服务仅在 App 前台使用 Metal 推理。开启黑屏模式可保持前台运行，浅色提示会持续移动。真正锁屏或切到后台会中断请求，回到前台后请重试。")
                 .font(.system(size: 12))
                 .foregroundStyle(Color.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -207,17 +207,6 @@ struct ExperimentalServerView: View {
 
             Toggle("进入全黑模式时自动将屏幕亮度调至最低（退出恢复）", isOn: $model.burnInDimBrightness)
                 .font(.system(size: 14))
-
-            Toggle(isOn: $server.enableBackgroundAudioKeepAlive) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("静音音频保活（防止短时切后台断连）")
-                        .font(.system(size: 14))
-                    Text("维持零振幅静音流保持 TCP 监听活跃（不影响其他 App 播放）；推理仍需前台 Metal。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.secondary)
-                }
-            }
-            .disabled(server.isBusy || model.isImportingServerModel)
 
             Button {
                 model.enterBurnInGuard()
@@ -456,11 +445,11 @@ struct ExperimentalServerView: View {
         .background(cardBackground)
     }
 
-    // MARK: - 4. 长程任务与锁屏可实现性探测
+    // MARK: - 4. 设备状态
 
-    private var longRunProbeCard: some View {
+    private var deviceStatusCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("长程任务与锁屏可实现性探测")
+            Text("设备状态")
                 .font(.system(size: 16, weight: .semibold))
 
             HStack(spacing: 16) {
@@ -479,69 +468,6 @@ struct ExperimentalServerView: View {
                     Text(diagnostics.availableMemoryText)
                         .font(.system(size: 13, weight: .semibold, design: .monospaced))
                 }
-            }
-
-            Text(diagnostics.probeSummary)
-                .font(.system(size: 13))
-                .foregroundStyle(Color.primary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if diagnostics.isProbeRunning {
-                HStack(spacing: 12) {
-                    Text("已运行 \(diagnostics.probeElapsedSeconds) s")
-                    Text("后台 \(diagnostics.probeBackgroundSeconds) s")
-                    Text("锁屏 \(diagnostics.probeLockSeconds) s")
-                    Text(String(format: "最大间隔 %.1f s", diagnostics.probeMaxGapSeconds))
-                }
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(Color.secondary)
-            }
-
-            HStack(spacing: 10) {
-                Button {
-                    if diagnostics.isProbeRunning {
-                        diagnostics.stopProbe()
-                    } else {
-                        diagnostics.startProbe()
-                    }
-                } label: {
-                    Label(diagnostics.isProbeRunning ? "停止并生成探测结论" : "开始锁屏保活探针",
-                          systemImage: diagnostics.isProbeRunning ? "stop.circle.fill" : "waveform.path.ecg")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(diagnostics.isProbeRunning ? Color.orange : Color(.tertiarySystemBackground)))
-                        .foregroundStyle(diagnostics.isProbeRunning ? Color.white : Color.primary)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    copyWithFeedback(diagnostics.fullProbeReport, tag: "probe")
-                } label: {
-                    Label(copiedTag == "probe" ? "已复制" : "复制报告",
-                          systemImage: copiedTag == "probe" ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 14, weight: .medium))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color(.tertiarySystemBackground)))
-                        .foregroundStyle(Color.primary)
-                }
-                .buttonStyle(.plain)
-            }
-
-            if !diagnostics.probeLogLines.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(diagnostics.probeLogLines.suffix(6), id: \.self) { line in
-                        Text(line)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(Color.secondary)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color(.tertiarySystemBackground)))
             }
         }
         .padding(16)

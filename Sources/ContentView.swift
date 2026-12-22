@@ -97,6 +97,7 @@ struct ContentView: View {
         .background(InputObserver(onInput: model.noteInput))
         .onChange(of: scenePhase, initial: true) { _, phase in
             model.setDisplayActive(phase == .active)
+            if phase == .background { model.pauseListeningInBackground() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UITextView.textDidChangeNotification)) { _ in
             model.noteInput()
@@ -697,12 +698,7 @@ private struct InfoSheet: View {
                     // 翻译需求：一级菜单只显示已选/已输入的内容，点进二级页面选择或输入
                     instructionSection
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Toggle("外观跟随系统", isOn: $followSystemAppearance)
-                        Text("翻译界面每分钟轻移一次。连续 5 分钟无操作且无新语音文字时，恢复系统自动锁屏。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
+                    Toggle("外观跟随系统", isOn: $followSystemAppearance)
 
                     // 模型：当前选择、引导、已安装列表、下载
                 VStack(alignment: .leading, spacing: 8) {
@@ -949,7 +945,7 @@ private struct InfoSheet: View {
                     Text("关于这个项目")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(Color.primary)
-                    Text("v1.4.0-beta.1 新增：实验功能（局域网 llama.cpp HTTP 服务，支持 OpenAI Responses API 与 Chat Completions、任意 4B/8B GGUF、Low Think 预算控制）、iPad OLED 全黑滚动防烧屏挂机（支持最大 64K 自定义上下文）、长程锁屏可实现性探测与代码审计加固。\nv1.3.0：阿拉伯语输出（RTL 排版）、深色模式、长句滚底、识别语言占用清除。")
+                    Text("v1.4.0-beta.1 新增：实验功能（局域网 llama.cpp HTTP 服务，支持 OpenAI Responses API 与 Chat Completions、任意 4B/8B GGUF、Low Think 预算控制）、iPad OLED 全黑滚动防烧屏挂机（支持最大 64K 自定义上下文）、翻译界面白底微移。\nv1.3.0：阿拉伯语输出（RTL 排版）、深色模式、长句滚底、识别语言占用清除。")
                         .font(.system(size: 13))
                         .foregroundStyle(Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1072,7 +1068,7 @@ private struct InfoSheet: View {
                         }
                         Text(model.lanServer.isRunning
                              ? "运行中 · \(model.lanServer.baseURLString)（\(model.lanServer.activeModelName)）"
-                             : "开启局域网 Responses API / 加载 4B·8B GGUF（Low Think）/ 锁屏保活与防烧屏")
+                             : "开启局域网 Responses API / 加载 4B·8B GGUF（Low Think）/ 前台黑屏挂机")
                             .font(.system(size: 12))
                             .foregroundStyle(Color.secondary)
                             .fixedSize(horizontal: false, vertical: true)

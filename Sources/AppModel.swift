@@ -127,7 +127,7 @@ final class AppModel: ObservableObject {
     @Published var isLoadingModel: Bool = true
     @Published var isTranslating: Bool = false
 
-    // MARK: 实验功能：局域网 llama.cpp 服务 / 防烧屏 / 长程探测
+    // MARK: 实验功能：局域网 llama.cpp 服务 / 防烧屏 / 设备状态
 
     let lanServer: LANServerManager = LANServerManager()
     lazy var longRunDiagnostics: LongRunDiagnostics = LongRunDiagnostics()
@@ -182,6 +182,7 @@ final class AppModel: ObservableObject {
     private var lastLevelUpdateAt: TimeInterval = 0
     /// 音频会话中断监听 token
     private var audioSessionObservers: [NSObjectProtocol] = []
+    private var isStoppingListening = false
     private var displayActive = false
     private var idleDeadline = ContinuousClock.now
     private var idleTask: Task<Void, Never>?
@@ -243,16 +244,26 @@ final class AppModel: ObservableObject {
     func exitBurnInGuard() {
         isBurnInGuardActive = false
         noteInput()
+        updateIdleTimer()
     }
 
     func setDisplayActive(_ active: Bool) {
         displayActive = active
+        itx_pause_translation(active ? 0 : 1)
         if active {
             noteInput()
+            pump()
         } else {
             idleTask?.cancel()
             idleTask = nil
             updateIdleTimer()
+        }
+    }
+
+    func pauseListeningInBackground() {
+        guard isListening else { return }
+        Task { @MainActor [weak self] in
+            await self?.stopListening()
         }
     }
 
@@ -267,8 +278,10 @@ final class AppModel: ObservableObject {
                 do { try await ContinuousClock().sleep(until: deadline) } catch { return }
             }
             guard !Task.isCancelled else { return }
-            self?.idleTask = nil
-            self?.updateIdleTimer()
+            guard let self else { return }
+            self.idleTask = nil
+            self.updateIdleTimer()
+            if self.isListening { await self.stopListening() }
         }
     }
 
@@ -581,8 +594,6 @@ final class AppModel: ObservableObject {
             localeIDs = [localeIDs[0]]
         }
         activeLocaleIDs = Set(localeIDs)
-        // 若后台静音保活在运行，先让出 AVAudioSession 给 ASR 录音（录音本身满足后台音频保活）
-        BackgroundAudioKeeper.shared.suspendForASR()
 
         sessionToken += 1
         let token: Int = sessionToken
@@ -596,6 +607,11 @@ final class AppModel: ObservableObject {
                 }
             }
             isListening = true
+            noteInput()
+            if UIApplication.shared.applicationState == .background {
+                await stopListening()
+                return
+            }
             level = 0
             statusText = "聆听中…（" + asrEngineName + "）"
             updateIdleTimer()
@@ -606,14 +622,15 @@ final class AppModel: ObservableObject {
             asr = nil
             isListening = false
             updateIdleTimer()
-            BackgroundAudioKeeper.shared.resumeAfterASR()
             await handleSpeechStartError(error)
             statusText = isModelReady ? "就绪" : statusText
         }
     }
 
     func stopListening() async {
-        guard isListening || asr != nil else { return }
+        guard !isStoppingListening, isListening || asr != nil else { return }
+        isStoppingListening = true
+        defer { isStoppingListening = false }
 
         if let engine = asr {
             await engine.stop()
@@ -624,7 +641,6 @@ final class AppModel: ObservableObject {
         levelPeak = 0.45
         livePartial = ""
         updateIdleTimer()
-        BackgroundAudioKeeper.shared.resumeAfterASR()
         statusNoticeToken += 1
         statusNoticeUntil = nil
 
@@ -656,11 +672,11 @@ final class AppModel: ObservableObject {
                 }
                 combined += trimmed
             }
-            if combined != transcript && itxHasMeaningfulText(trimmed) { noteInput() }
+            if isListening && !isStoppingListening && combined != transcript && itxHasMeaningfulText(trimmed) { noteInput() }
             transcript = combined
 
         case let .final(localeID, text):
-            if itxHasMeaningfulText(text) { noteInput() }
+            if isListening && !isStoppingListening && itxHasMeaningfulText(text) { noteInput() }
             handleFinal(localeID: localeID, text: text)
 
         case let .level(value):
@@ -950,7 +966,7 @@ final class AppModel: ObservableObject {
 
     /// 串行消费队列：一次只跑一条推理，跑完再 pump 下一条。
     private func pump() {
-        guard !isPumping, !jobs.isEmpty, isModelReady else { return }
+        guard displayActive, !isPumping, !jobs.isEmpty, isModelReady else { return }
 
         let job: TranslationJob = jobs.removeFirst()
         isPumping = true
@@ -994,6 +1010,11 @@ final class AppModel: ObservableObject {
                     self.currentSource = result.sourceText
                     self.metrics = result.metrics
                     self.lastLatencyMS = result.latencyMS
+                }
+            } catch is CancellationError {
+                // 保留被打断的这句，若队列已满则沿用丢最旧的规则。
+                if currentGeneration == self.generation, self.jobs.count < AppModel.maxQueuedJobs {
+                    self.jobs.insert(job, at: 0)
                 }
             } catch {
                 if currentGeneration == self.generation {

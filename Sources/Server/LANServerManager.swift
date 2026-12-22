@@ -151,7 +151,6 @@ final class LANServerManager: ObservableObject {
     @Published var defaultMaxOutputTokens: Int32 = 1024
     @Published var thinkMode: ServerThinkMode = .low
     @Published var apiKey: String = ""
-    @Published var enableBackgroundAudioKeepAlive: Bool = true
     @Published var autoEnterBurnInOnStart: Bool = false
     @Published var unloadTranslatorWhenSeparateModel: Bool = true
 
@@ -194,7 +193,6 @@ final class LANServerManager: ObservableObject {
         static let maxOut       = "itx.lanserver.maxOut"
         static let thinkMode    = "itx.lanserver.thinkMode"
         static let apiKey       = "itx.lanserver.apiKey"
-        static let bgAudio      = "itx.lanserver.bgAudio"
         static let autoBurnIn   = "itx.lanserver.autoBurnIn"
         static let unloadMain   = "itx.lanserver.unloadMain"
     }
@@ -277,7 +275,6 @@ final class LANServerManager: ObservableObject {
         d.set(Int(defaultMaxOutputTokens), forKey: DefaultsKey.maxOut)
         d.set(thinkMode.rawValue, forKey: DefaultsKey.thinkMode)
         d.set(apiKey, forKey: DefaultsKey.apiKey)
-        d.set(enableBackgroundAudioKeepAlive, forKey: DefaultsKey.bgAudio)
         d.set(autoEnterBurnInOnStart, forKey: DefaultsKey.autoBurnIn)
         d.set(unloadTranslatorWhenSeparateModel, forKey: DefaultsKey.unloadMain)
     }
@@ -301,9 +298,6 @@ final class LANServerManager: ObservableObject {
             thinkMode = t
         }
         if let k = d.string(forKey: DefaultsKey.apiKey) { apiKey = k }
-        if d.object(forKey: DefaultsKey.bgAudio) != nil {
-            enableBackgroundAudioKeepAlive = d.bool(forKey: DefaultsKey.bgAudio)
-        }
         if d.object(forKey: DefaultsKey.autoBurnIn) != nil {
             autoEnterBurnInOnStart = d.bool(forKey: DefaultsKey.autoBurnIn)
         }
@@ -352,14 +346,13 @@ final class LANServerManager: ObservableObject {
             didPauseMainTranslator = false
         }
 
-        let gpuLayers: Int32 = LlamaTranslator.recommendedGPULayers
         let modelPath = targetEntry.url.path
         let nCtx = contextLength
         let engineRef = self.engine
 
         do {
             try await Task.detached(priority: .userInitiated) {
-                try engineRef.load(modelPath: modelPath, nCtx: nCtx, nGpuLayers: gpuLayers)
+                try engineRef.load(modelPath: modelPath, nCtx: nCtx)
             }.value
         } catch {
             isStarting = false
@@ -382,14 +375,6 @@ final class LANServerManager: ObservableObject {
             apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         )
         sharedState.setConfig(snapshot)
-
-        if enableBackgroundAudioKeepAlive {
-            if let audioErr = BackgroundAudioKeeper.shared.start(for: .server) {
-                appendLog("警告：\(audioErr)")
-            } else {
-                appendLog("已开启静音音频保活")
-            }
-        }
 
         guard let nwPort = NWEndpoint.Port(rawValue: effectivePort) else {
             stopServer()
@@ -458,10 +443,6 @@ final class LANServerManager: ObservableObject {
         activeModelDescription = ""
         activeContextLength = 0
         statusText = "正在释放模型…"
-
-        if enableBackgroundAudioKeepAlive {
-            BackgroundAudioKeeper.shared.stop(for: .server)
-        }
 
         let engineRef = self.engine
         let shouldResumeMain = didPauseMainTranslator
