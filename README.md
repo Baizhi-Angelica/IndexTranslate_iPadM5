@@ -9,7 +9,7 @@
 ![model](https://img.shields.io/badge/model-Apache--2.0-blue)
 ![runtime](https://img.shields.io/badge/runtime-llama.cpp-orange)
 ![ui](https://img.shields.io/badge/ui-SwiftUI-purple)
-![release](https://img.shields.io/badge/release-v1.3.0-brightgreen)
+![release](https://img.shields.io/badge/release-v1.4.0-brightgreen)
 
 <img src="docs/images/translation.jpg" width="32%"> <img src="docs/images/listening.jpg" width="32%"> <img src="docs/images/model-picker.jpg" width="32%">
 
@@ -20,6 +20,15 @@
 音频和文字都只在本机流转，不上传任何服务器。整个 App 不依赖云端、不需要 Mac 开发环境：构建在 GitHub Actions，装机在 Windows 上用 Sideloadly。
 
 模型是 [IndexTeam / bilibili 的 Index-Translate-2B](https://huggingface.co/IndexTeam/Index-Translate-2B)（Apache-2.0）。**本仓库不分发模型权重**，App 只在你点击下载时联网拉取官方 GGUF，或读取你自己放进设备的 `.gguf` 文件。
+
+## v1.4.0 局域网服务（实验）
+
+在 ⓘ → 实验功能中选择模型和上下文，启动后复制地址。服务需要保持前台，可开启黑屏挂机，双击退出。日常翻译沿用原有缓存配置。服务默认会暂时卸载翻译模型，停服后恢复。
+
+- 自带模型可直接选。服务专用 GGUF 请从实验面板导入，或放在 `Documents/ServerModels`。
+- 服务默认启用 Q8_0 KV 缓存和 Flash Attention。遇到兼容性问题可停服关闭开关，恢复 FP16 缓存和自动选择。上下文最多 131072 token，输出上限 32768 token，输入和输出共享上下文。新安装默认输出上限 4096，升级保留原设置。
+- `GET /health` 的 `available_memory_before_load_mb` 与 `available_memory_mb` 分别为加载前、查询时的进程可用余量（MiB）。这个值会动态变化。两次读数之差不能精确代表 KV 占用。对支持的 GGUF 模型，面板按全注意力层数 × KV 头数 × (K 维度 + V 维度) × 上下文长度估算缓存元素数。FP16 每元素 2 字节，Q8_0 每 32 个元素 34 字节。
+- 文本接口支持 `GET /v1/models`、`POST /v1/responses` 和 `POST /v1/chat/completions`。Low 和 Medium 最多用一半可用输出预算思考，上限各为 256 和 1024 token。请求上限不超过 32 时，这两档改为直出。翻译建议传 `reasoning: {"effort":"none"}`（Responses）或 `reasoning_effort: "none"`（Chat Completions）。
 
 ## 特性
 
@@ -63,7 +72,7 @@ v1.3.0 新增阿拉伯语输出（RTL 从右到左排版）与长句自动滚底
 
 > 目标是"没有 Mac、只有 Windows 电脑 + 一台 iPad"也能装好。完整版（含排障）见 **[docs/INSTALL-IPAD.md](docs/INSTALL-IPAD.md)**。
 
-1. **拿到 ipa**：从 [Releases](https://github.com/Baizhi-Angelica/IndexTranslate_iPadM5/releases) 下载最新的 `index-translate-v1.3.0-unsigned.ipa`。这是**未签名**包，下一步用你的 Apple ID 重签。
+1. **拿到 ipa**：从 [Releases](https://github.com/Baizhi-Angelica/IndexTranslate_iPadM5/releases) 下载最新的 `index-translate-v1.4.0-unsigned.ipa`。这是**未签名**包，下一步用你的 Apple ID 重签。
 2. **装进 iPad**：先从 **Apple 官网**装 [iTunes（Windows）](https://www.apple.com/itunes/download/win64) 或 [iCloud for Windows](https://support.apple.com/zh-cn/downloads)（两者都会装 Apple 设备驱动），再从 <https://sideloadly.io/> 装 Sideloadly；连上 iPad → 填 Apple ID → 拖入 ipa → Start。首次需要在 iPad 的「设置 → 隐私与安全性 → 开发者模式」里打开开发者模式并重启。
 3. **放模型**：二选一——① 打开 App，在模型卡片里点「下载 Q4_K_M / Q8_0」（**优先 ModelScope 国内直连**，失败自动换 `hf-mirror.com` → `huggingface.co`）；② **手动下载**：Safari 打开 [ModelScope 模型页](https://www.modelscope.cn/models/IndexTeam/Index-Translate-2B-GGUF) → 点 `Index-Translate-2B.Q4_K_M.gguf` 或 `Q8_0` → 在「文件」App 里把它拖进 **我的 iPad → index-translate**，回到 App 会自动发现。
 4. **授权并说话**：允许麦克风 → 选输入语言和输出语言 → 点大圆麦克风按钮 → 说一句中文或英文，定稿后自动翻译。

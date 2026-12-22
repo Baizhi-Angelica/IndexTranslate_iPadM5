@@ -9,7 +9,7 @@
 //    OpenAI Chat Completions API（POST /v1/chat/completions）、
 //    模型列表（GET /v1/models）与健康检查（GET /health）；
 //  - 支持加载 Documents 里的任意 .gguf 模型（如 4B / 8B 思考模型）、
-//    自定义上下文长度（推荐 8K–16K，最大 64K = 65536）与 Low Think token 预算控制。
+//    自定义上下文长度（推荐 8K–16K，最大 128K = 131072）与 Low Think token 预算控制。
 //
 
 import Combine
@@ -55,6 +55,12 @@ enum ServerThinkMode: String, CaseIterable, Identifiable {
         }
     }
 
+    func forOutputLimit(_ limit: Int32) -> ServerThinkMode {
+        // 极短请求没有足够空间容纳思考与闭合标记，直接生成正文。High 仍尊重显式选择。
+        if limit <= 32 && (self == .low || self == .medium) { return .off }
+        return self
+    }
+
     var enablesThinking: Bool {
         return self != .off
     }
@@ -77,6 +83,10 @@ enum ServerThinkMode: String, CaseIterable, Identifiable {
 
 private struct ServerConfigSnapshot: Sendable {
     let sessionID: UUID
+    let q8KV: Bool
+    let beforeLoadMiB: Int
+
+    var outputLimit: Int32 { min(LANServerManager.maxOutputLength, contextLength - 64) }
     let modelPath: String
     let modelName: String
     let contextLength: Int32
@@ -101,6 +111,8 @@ private final class ServerSharedState: @unchecked Sendable {
         if let old = config {
             config = ServerConfigSnapshot(
                 sessionID: old.sessionID,
+                q8KV: old.q8KV,
+                beforeLoadMiB: old.beforeLoadMiB,
                 modelPath: old.modelPath,
                 modelName: old.modelName,
                 contextLength: old.contextLength,
@@ -130,16 +142,19 @@ private final class ServerSharedState: @unchecked Sendable {
 @MainActor
 final class LANServerManager: ObservableObject {
 
-    /// 上下文长度范围：最小 2K，推荐 8K，上限 64K（65536）
+    /// 上下文长度范围：最小 2K，推荐 8K，上限 128K（131072）
     static let minContextLength: Int32 = 2048
     static let recommendedContextLength: Int32 = 8192
-    static let maxContextLength: Int32 = 65536
+    static let maxContextLength: Int32 = 131072
+    nonisolated static let maxOutputLength: Int32 = 32768
     static let contextPresets: [(label: String, value: Int32)] = [
         ("4K", 4096),
-        ("8K 推荐", 8192),
+        ("8K", 8192),
         ("16K", 16384),
         ("32K", 32768),
-        ("64K 最大", 65536),
+        ("64K", 65536),
+        ("96K", 98304),
+        ("128K", maxContextLength),
     ]
 
     // MARK: - 可配置项（UserDefaults 持久化）
@@ -148,9 +163,11 @@ final class LANServerManager: ObservableObject {
     @Published var selectedModelName: String = ""
     @Published var contextLength: Int32 = LANServerManager.recommendedContextLength
     @Published var customContextText: String = "8192"
-    @Published var defaultMaxOutputTokens: Int32 = 1024
+    @Published var defaultMaxOutputTokens: Int32 = 4096
     @Published var thinkMode: ServerThinkMode = .low
     @Published var apiKey: String = ""
+    @Published var useQ8KV = true
+    @Published private(set) var beforeLoadMiB = 0
     @Published var autoEnterBurnInOnStart: Bool = false
     @Published var unloadTranslatorWhenSeparateModel: Bool = true
 
@@ -193,6 +210,7 @@ final class LANServerManager: ObservableObject {
         static let maxOut       = "itx.lanserver.maxOut"
         static let thinkMode    = "itx.lanserver.thinkMode"
         static let apiKey       = "itx.lanserver.apiKey"
+        static let q8KV         = "itx.lanserver.q8KV"
         static let autoBurnIn   = "itx.lanserver.autoBurnIn"
         static let unloadMain   = "itx.lanserver.unloadMain"
     }
@@ -275,6 +293,7 @@ final class LANServerManager: ObservableObject {
         d.set(Int(defaultMaxOutputTokens), forKey: DefaultsKey.maxOut)
         d.set(thinkMode.rawValue, forKey: DefaultsKey.thinkMode)
         d.set(apiKey, forKey: DefaultsKey.apiKey)
+        d.set(useQ8KV, forKey: DefaultsKey.q8KV)
         d.set(autoEnterBurnInOnStart, forKey: DefaultsKey.autoBurnIn)
         d.set(unloadTranslatorWhenSeparateModel, forKey: DefaultsKey.unloadMain)
     }
@@ -285,7 +304,7 @@ final class LANServerManager: ObservableObject {
         if let m = d.string(forKey: DefaultsKey.model) { selectedModelName = m }
         let ctx = d.integer(forKey: DefaultsKey.ctx)
         if ctx >= Int(Self.minContextLength) {
-            let clamped = min(Int32(ctx), Self.maxContextLength)
+            let clamped = Int32(min(ctx, Int(Self.maxContextLength)))
             contextLength = clamped
             customContextText = String(clamped)
         } else {
@@ -293,11 +312,12 @@ final class LANServerManager: ObservableObject {
             customContextText = String(Self.recommendedContextLength)
         }
         let maxOut = d.integer(forKey: DefaultsKey.maxOut)
-        if maxOut >= 64 { defaultMaxOutputTokens = Int32(maxOut) }
+        if maxOut >= 64 { defaultMaxOutputTokens = Int32(min(maxOut, Int(Self.maxOutputLength))) }
         if let rawThink = d.string(forKey: DefaultsKey.thinkMode), let t = ServerThinkMode(rawValue: rawThink) {
             thinkMode = t
         }
         if let k = d.string(forKey: DefaultsKey.apiKey) { apiKey = k }
+        if let q8 = d.object(forKey: DefaultsKey.q8KV) as? Bool { useQ8KV = q8 }
         if d.object(forKey: DefaultsKey.autoBurnIn) != nil {
             autoEnterBurnInOnStart = d.bool(forKey: DefaultsKey.autoBurnIn)
         }
@@ -348,16 +368,20 @@ final class LANServerManager: ObservableObject {
 
         let modelPath = targetEntry.url.path
         let nCtx = contextLength
+        let q8KV = useQ8KV
+        beforeLoadMiB = Int(LlamaTranslator.availableMemoryBytes / 1_048_576)
         let engineRef = self.engine
 
         do {
             try await Task.detached(priority: .userInitiated) {
-                try engineRef.load(modelPath: modelPath, nCtx: nCtx)
+                try engineRef.load(modelPath: modelPath, nCtx: nCtx, q8KV: q8KV)
             }.value
         } catch {
             isStarting = false
+            beforeLoadMiB = 0
             statusText = "模型加载失败"
-            errorMessage = "局域网服务加载模型失败：\(error.localizedDescription)（如上下文设为 32K/64K 导致内存不足，请调低 n_ctx 后重试）"
+            errorMessage = "局域网服务加载模型失败：\(error.localizedDescription)（如长上下文导致内存不足，请调低 n_ctx 后重试）"
+            if q8KV { errorMessage += " 如模型不支持量化缓存，请关闭 Q8_0 KV 后重试。" }
             if didPauseMainTranslator {
                 didPauseMainTranslator = false
                 onResumeMainTranslator?()
@@ -367,6 +391,8 @@ final class LANServerManager: ObservableObject {
 
         let snapshot = ServerConfigSnapshot(
             sessionID: UUID(),
+            q8KV: q8KV,
+            beforeLoadMiB: beforeLoadMiB,
             modelPath: modelPath,
             modelName: targetEntry.name,
             contextLength: nCtx,
@@ -442,6 +468,7 @@ final class LANServerManager: ObservableObject {
         activeModelName = ""
         activeModelDescription = ""
         activeContextLength = 0
+        beforeLoadMiB = 0
         statusText = "正在释放模型…"
 
         let engineRef = self.engine
@@ -661,9 +688,14 @@ final class LANServerManager: ObservableObject {
                 "backend": "metal",
                 "think_mode": config.thinkMode.rawValue,
                 "context_length": config.contextLength,
+                "max_output_tokens": config.outputLimit,
                 "app_state": snap.inBackground ? "background" : "foreground",
                 "thermal_state": thermal,
                 "available_memory_mb": availMB,
+                "available_memory_before_load_mb": config.beforeLoadMiB,
+                "kv_cache_type": config.q8KV ? "q8_0" : "f16",
+                "flash_attention_mode": config.q8KV ? "enabled" : "auto",
+                "default_max_output_tokens": min(config.defaultMaxOutputTokens, config.outputLimit),
             ])
 
         case ("GET", "/v1/models"), ("GET", "/models"):
@@ -749,12 +781,13 @@ final class LANServerManager: ObservableObject {
                 connection.cancel()
                 return
             }
+            let clampedMaxOut = min(maxOut, config.outputLimit)
             self.runInferenceForResponses(messages: messages,
                                           requestedModel: requestedModel,
-                                          maxOutputTokens: min(maxOut, config.contextLength - 64),
+                                          maxOutputTokens: clampedMaxOut,
                                           temperature: temperature,
                                           topP: topP,
-                                          thinkMode: effectiveThink,
+                                          thinkMode: effectiveThink.forOutputLimit(clampedMaxOut),
                                           stream: stream,
                                           on: connection)
         }
@@ -1060,12 +1093,13 @@ final class LANServerManager: ObservableObject {
                 connection.cancel()
                 return
             }
+            let clampedMaxOut = min(maxOut, config.outputLimit)
             self.runInferenceForChatCompletions(messages: messages,
                                                 requestedModel: requestedModel,
-                                                maxOutputTokens: min(maxOut, config.contextLength - 64),
+                                                maxOutputTokens: clampedMaxOut,
                                                 temperature: temperature,
                                                 topP: topP,
-                                                thinkMode: effectiveThink,
+                                                thinkMode: effectiveThink.forOutputLimit(clampedMaxOut),
                                                 stream: stream,
                                                 on: connection)
         }

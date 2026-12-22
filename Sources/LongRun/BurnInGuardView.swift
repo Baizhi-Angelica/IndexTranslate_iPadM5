@@ -4,8 +4,8 @@
 //
 //  iPad Tandem OLED 防烧屏纯黑熄屏模式：
 //  - 全屏纯黑（#000000），在 OLED 屏幕上绝大部分像素完全熄灭；
-//  - 保持 App 处于前台（Metal GPU 满血不降频、不被 iOS 后台拦截）；
-//  - 使用较浅色低亮度白字清晰标注「双击屏幕退出」，并持续平滑滚动/漂移位置，
+//  - 保持 App 处于前台，供 Metal 推理使用；
+//  - 使用白字标注「双击屏幕退出」，并持续平滑滚动/漂移位置，
 //    避免任何静态像素长期点亮造成烧屏；
 //  - 可选自动调低屏幕亮度并在退出/切后台时自动恢复。
 //
@@ -27,14 +27,15 @@ struct BurnInGuardView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let safeW = max(80, geometry.size.width * 0.34)
-            let safeH = max(80, geometry.size.height * 0.34)
+            let textWidth = max(0, min(geometry.size.width - 32, 360))
+            let safeW = max(0, min(geometry.size.width * 0.34, (geometry.size.width - textWidth) / 2 - 8))
+            let safeH = max(0, min(geometry.size.height * 0.34, geometry.size.height / 2 - 92))
 
             TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { timeline in
                 let elapsed = timeline.date.timeIntervalSince(startDate)
                 // 李萨如（Lissajous）双频平滑轨迹：持续缓慢滚动遍历屏幕安全区域，绝不停留于同一像素
-                let offsetX = CGFloat(sin(elapsed * 0.19)) * safeW
-                let offsetY = CGFloat(cos(elapsed * 0.13)) * safeH
+                let offsetX = CGFloat(sin(elapsed * 0.019)) * safeW
+                let offsetY = CGFloat(cos(elapsed * 0.013)) * safeH
 
                 ZStack {
                     Color.black
@@ -42,28 +43,28 @@ struct BurnInGuardView: View {
 
                     VStack(spacing: 8) {
                         Text("双击屏幕任意位置退出")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.32))
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(Color.white)
 
                         Text(clockText)
                             .font(.system(size: 28, weight: .light, design: .monospaced))
-                            .foregroundStyle(Color.white.opacity(0.24))
+                            .foregroundStyle(Color.white.opacity(0.90))
 
                         Text(statusLine)
                             .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(Color.white.opacity(0.22))
+                            .foregroundStyle(Color.white.opacity(0.82))
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
 
                         if !detailLine.isEmpty {
                             Text(detailLine)
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Color.white.opacity(0.18))
+                                .foregroundStyle(Color.white.opacity(0.76))
                                 .multilineTextAlignment(.center)
                                 .lineLimit(2)
                         }
                     }
-                    .frame(maxWidth: min(geometry.size.width - 48, 360))
+                    .frame(maxWidth: textWidth)
                     .offset(x: offsetX, y: offsetY)
                 }
             }
@@ -109,7 +110,7 @@ struct BurnInGuardView: View {
         guard dimBrightnessOnEnter, savedBrightness == nil,
               UIApplication.shared.applicationState == .active else { return }
         savedBrightness = UIScreen.main.brightness
-        UIScreen.main.brightness = 0.01
+        UIScreen.main.brightness = min(UIScreen.main.brightness, 0.20)
     }
 
     private func restoreBrightness() {

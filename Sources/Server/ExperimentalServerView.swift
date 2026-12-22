@@ -3,7 +3,7 @@
 //  ITXTranslate
 //
 //  ⓘ →「实验功能」二级页面：
-//  1. 局域网 llama.cpp HTTP 服务（Responses API / Chat Completions / 任意 4B·8B GGUF / Low Think / 最大 64K 上下文）
+//  1. 局域网 llama.cpp HTTP 服务（Responses API / Chat Completions / 任意 4B·8B GGUF / Low Think / 最大 128K 上下文）
 //  2. iPad Tandem OLED 全黑防烧屏挂机（持续平滑滚动浅白字提示双击退出，保持前台满血 Metal GPU）
 //  3. 设备热状态与可用内存
 //
@@ -22,7 +22,9 @@ struct ExperimentalServerView: View {
     @State private var showFileImporter: Bool = false
     @State private var copiedTag: String = ""
 
-    private let maxOutChoices: [Int32] = [512, 1024, 2048, 4096]
+    @State private var kvLayout = itx_kv_layout()
+
+    private let maxOutChoices: [Int32] = [512, 1024, 2048, 4096, 8192, 16384, LANServerManager.maxOutputLength]
 
     var body: some View {
         ScrollView {
@@ -46,6 +48,15 @@ struct ExperimentalServerView: View {
                                             currentTranslatorModel: model.currentModelName)
             diagnostics.startTelemetryTimer()
         }
+        .task(id: server.availableModels.first(where: { $0.name == server.selectedModelName })?.url) {
+            kvLayout = itx_kv_layout()
+            guard let path = server.availableModels.first(where: { $0.name == server.selectedModelName })?.url.path else { return }
+            let layout = await Task.detached(priority: .utility) {
+                path.withCString { itx_read_kv_layout($0) }
+            }.value
+            if !Task.isCancelled { kvLayout = layout }
+        }
+        .onChange(of: server.isRunning) { _, _ in diagnostics.refreshHardwareTelemetry() }
         .onDisappear { diagnostics.stopTelemetryTimer() }
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [UTType.data],
@@ -205,7 +216,7 @@ struct ExperimentalServerView: View {
                     server.savePreferences()
                 }
 
-            Toggle("进入全黑模式时自动将屏幕亮度调至最低（退出恢复）", isOn: $model.burnInDimBrightness)
+            Toggle("黑屏时将亮度限制在 20% 以内（退出恢复）", isOn: $model.burnInDimBrightness)
                 .font(.system(size: 14))
 
             Button {
@@ -225,7 +236,23 @@ struct ExperimentalServerView: View {
         .background(cardBackground)
     }
 
-    // MARK: - 3. 模型、64K 以内上下文与 Low Think 配置
+    // MARK: - 3. 模型、128K 以内上下文与 Low Think 配置
+
+    @ViewBuilder
+    private var cacheEstimate: some View {
+        let perToken = server.useQ8KV ? kvLayout.q8_bytes_per_token : kvLayout.f16_bytes_per_token
+        if perToken > 0 {
+            let mib = Double(perToken) * Double(server.contextLength) / 1_048_576
+            Text("注意力 KV 缓存约 \(mib, specifier: "%.1f") MiB（每 1K 约 \(Double(perToken) / 1024, specifier: "%.2f") MiB）。仅估算缓存，不含权重、循环状态和工作区。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        if kvLayout.trained_context > 0 && UInt32(server.contextLength) > kvLayout.trained_context {
+            Text("已超过模型标注的上下文长度 \(kvLayout.trained_context) token，长文效果可能下降。")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+        }
+    }
 
     private var modelSelectionCard: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -285,27 +312,32 @@ struct ExperimentalServerView: View {
                         .disabled(server.isBusy || model.isImportingServerModel)
                     }
                 }
+            }
 
-                if let selectedEntry = server.availableModels.first(where: { $0.name == server.selectedModelName }) {
-                    let assessment = diagnostics.memoryAssessment(forModelBytes: selectedEntry.sizeBytes,
-                                                                  contextLength: server.contextLength)
-                    HStack(alignment: .top, spacing: 6) {
-                        Image(systemName: assessment.level == "高风险" ? "exclamationmark.triangle.fill" : "memorychip")
-                            .foregroundStyle(assessment.level == "高风险" ? Color.orange : Color.secondary)
-                            .padding(.top, 2)
-                        Text("内存评估（\(assessment.level)）：\(assessment.detail)")
-                            .font(.system(size: 12))
-                            .foregroundStyle(assessment.level == "高风险" ? Color.orange : Color.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+            Group {
+                if server.isRunning && server.beforeLoadMiB > 0 {
+                    Text("进程内存余量 · 加载前 \(server.beforeLoadMiB) MiB → 当前 \(diagnostics.availableMemoryText)")
+                } else {
+                    Text("当前进程内存余量 · \(diagnostics.availableMemoryText)")
                 }
             }
+            .font(.footnote.monospacedDigit())
+            .foregroundStyle(.secondary)
+
+            cacheEstimate
+
+            Toggle("Q8_0 KV 缓存 + Flash Attention", isOn: $server.useQ8KV)
+                .disabled(server.isBusy)
+                .onChange(of: server.useQ8KV) { _, _ in server.savePreferences() }
+            Text("仅用于局域网服务。量化可减少长上下文的缓存占用，效果因模型而异。关闭后使用 FP16 缓存，Flash Attention 由引擎自动选择。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
 
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("上下文长度（n_ctx，上限 64K）")
+                    Text("上下文长度（n_ctx，上限 128K）")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(Color.secondary)
                     Spacer()
@@ -314,7 +346,7 @@ struct ExperimentalServerView: View {
                         .foregroundStyle(Color.primary)
                 }
 
-                HStack(spacing: 6) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 58), spacing: 6)], spacing: 6) {
                     ForEach(LANServerManager.contextPresets, id: \.value) { preset in
                         let selected = (server.contextLength == preset.value)
                         Button {
@@ -339,7 +371,7 @@ struct ExperimentalServerView: View {
                     Text("自定义：")
                         .font(.system(size: 12))
                         .foregroundStyle(Color.secondary)
-                    TextField("2048–65536 或如 12k", text: $server.customContextText)
+                    TextField("2048–131072 或如 128k", text: $server.customContextText)
                         .keyboardType(.asciiCapable)
                         .font(.system(size: 13, design: .monospaced))
                         .padding(.horizontal, 10)
@@ -358,7 +390,7 @@ struct ExperimentalServerView: View {
                     .disabled(server.isBusy || model.isImportingServerModel)
                 }
 
-                Text("iPad 推荐 8K（8192）或 16K（16384），兼顾速度与 KV Cache 内存；长文档可设至 32K–64K（65536 上限，8B 模型开 64K 对 16 GB 内存仍较吃紧，建议按上方内存评估调整）。")
+                Text("输入和输出共用上下文。上限为 128K，输出最多 32K。请结合模型训练长度和进程内存余量选择。")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -377,7 +409,7 @@ struct ExperimentalServerView: View {
                 .onChange(of: server.thinkMode) { _, _ in
                     server.updateLiveSettingsIfRunning()
                 }
-                Text("Low Think 在 C 层限制思考不超过 256 token，到上限自动注入 </think> 转入最终回答；请求体里也可通过 reasoning.effort 逐次覆盖。")
+                Text("Low / Medium 最多用一半输出预算思考，上限分别为 256 / 1024 token。请求上限不超过 32 时直接回答。翻译可选 Off。")
                     .font(.system(size: 12))
                     .foregroundStyle(Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -392,10 +424,13 @@ struct ExperimentalServerView: View {
                         Text("\(val)").tag(val)
                     }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
                 .onChange(of: server.defaultMaxOutputTokens) { _, _ in
                     server.updateLiveSettingsIfRunning()
                 }
+                Text("当前默认上限 \(min(server.defaultMaxOutputTokens, server.contextLength - 64)) token。客户端可覆盖，实际输出还受输入长度限制。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 12) {
@@ -462,7 +497,7 @@ struct ExperimentalServerView: View {
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
-                    Text("剩余可用内存")
+                    Text("当前进程内存余量")
                         .font(.system(size: 11))
                         .foregroundStyle(Color.secondary)
                     Text(diagnostics.availableMemoryText)

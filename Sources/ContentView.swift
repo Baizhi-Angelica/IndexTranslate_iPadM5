@@ -945,7 +945,7 @@ private struct InfoSheet: View {
                     Text("关于这个项目")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(Color.primary)
-                    Text("v1.4.0-beta.1 新增：实验功能（局域网 llama.cpp HTTP 服务，支持 OpenAI Responses API 与 Chat Completions、任意 4B/8B GGUF、Low Think 预算控制）、iPad OLED 全黑滚动防烧屏挂机（支持最大 64K 自定义上下文）、翻译界面白底微移。\nv1.3.0：阿拉伯语输出（RTL 排版）、深色模式、长句滚底、识别语言占用清除。")
+                    Text("v1.4.0：翻译界面白底微移。实验功能支持局域网 Responses API 和 Chat Completions、最高 128K 上下文和 32K 输出、Q8_0 KV 缓存和前台黑屏挂机。\nv1.3.0：阿拉伯语输出（RTL 排版）、深色模式、长句滚底、识别语言占用清除。")
                         .font(.system(size: 13))
                         .foregroundStyle(Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
