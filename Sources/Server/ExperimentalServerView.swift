@@ -110,7 +110,7 @@ struct ExperimentalServerView: View {
                     } else {
                         Image(systemName: server.isRunning ? "stop.fill" : "play.fill")
                     }
-                    Text(server.isStarting ? "启动中…" : (server.isRunning ? "停止局域网服务" : "启动局域网服务"))
+                    Text(server.isStopping ? "释放模型中…" : server.isStarting ? "启动中…" : server.isRunning ? "停止局域网服务" : "启动局域网服务")
                         .font(.system(size: 15, weight: .semibold))
                 }
                 .frame(maxWidth: .infinity)
@@ -120,7 +120,7 @@ struct ExperimentalServerView: View {
                 .foregroundStyle(Color.white)
             }
             .buttonStyle(.plain)
-            .disabled(server.isStarting || model.isListening || model.isDownloading)
+            .disabled(server.isStarting || server.isStopping || (!server.isRunning && (model.isListening || model.isDownloading || model.isLoadingModel || model.isImportingServerModel)))
 
             if server.isRunning {
                 VStack(alignment: .leading, spacing: 8) {
@@ -216,7 +216,7 @@ struct ExperimentalServerView: View {
                         .foregroundStyle(Color.secondary)
                 }
             }
-            .disabled(server.isRunning || server.isStarting)
+            .disabled(server.isBusy || model.isImportingServerModel)
 
             Button {
                 model.enterBurnInGuard()
@@ -251,7 +251,7 @@ struct ExperimentalServerView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(Color.accentColor)
-                .disabled(server.isRunning || server.isStarting)
+                .disabled(server.isBusy || model.isImportingServerModel)
             }
 
             if model.models.isEmpty {
@@ -289,7 +289,7 @@ struct ExperimentalServerView: View {
                                       : Color(.tertiarySystemBackground)))
                         }
                         .buttonStyle(.plain)
-                        .disabled(server.isRunning || server.isStarting)
+                        .disabled(server.isBusy || model.isImportingServerModel)
                     }
                 }
 
@@ -338,7 +338,7 @@ struct ExperimentalServerView: View {
                                 .foregroundStyle(selected ? Color.white : Color.primary)
                         }
                         .buttonStyle(.plain)
-                        .disabled(server.isRunning || server.isStarting)
+                        .disabled(server.isBusy || model.isImportingServerModel)
                     }
                 }
 
@@ -352,7 +352,7 @@ struct ExperimentalServerView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(RoundedRectangle(cornerRadius: 8).fill(Color(.tertiarySystemBackground)))
-                        .disabled(server.isRunning || server.isStarting)
+                        .disabled(server.isBusy || model.isImportingServerModel)
                         .onSubmit {
                             server.applyCustomContextText()
                         }
@@ -362,7 +362,7 @@ struct ExperimentalServerView: View {
                     .font(.system(size: 13, weight: .medium))
                     .buttonStyle(.plain)
                     .foregroundStyle(Color.accentColor)
-                    .disabled(server.isRunning || server.isStarting)
+                    .disabled(server.isBusy || model.isImportingServerModel)
                 }
 
                 Text("iPad 推荐 8K（8192）或 16K（16384），兼顾速度与 KV Cache 内存；长文档可设至 32K–64K（65536 上限，8B 模型开 64K 对 16 GB 内存仍较吃紧，建议按上方内存评估调整）。")
@@ -416,7 +416,7 @@ struct ExperimentalServerView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .background(RoundedRectangle(cornerRadius: 8).fill(Color(.tertiarySystemBackground)))
-                        .disabled(server.isRunning || server.isStarting)
+                        .disabled(server.isBusy || model.isImportingServerModel)
                 }
                 .frame(width: 110)
 
@@ -446,7 +446,7 @@ struct ExperimentalServerView: View {
                         .foregroundStyle(Color.secondary)
                 }
             }
-            .disabled(server.isRunning || server.isStarting)
+            .disabled(server.isBusy || model.isImportingServerModel)
         }
         .padding(16)
         .background(cardBackground)
@@ -496,7 +496,7 @@ struct ExperimentalServerView: View {
             HStack(spacing: 10) {
                 Button {
                     if diagnostics.isProbeRunning {
-                        diagnostics.stopProbe(keepAudioAlive: server.isRunning && server.enableBackgroundAudioKeepAlive)
+                        diagnostics.stopProbe()
                     } else {
                         diagnostics.startProbe()
                     }

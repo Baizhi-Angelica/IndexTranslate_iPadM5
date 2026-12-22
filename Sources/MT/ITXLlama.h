@@ -24,6 +24,7 @@ typedef struct itx_stats {
     int32_t prompt_ms;
     int32_t gen_ms;
     int32_t aborted;
+    int32_t length_limited;
     int32_t think_budget_triggered;
 } itx_stats;
 
@@ -37,7 +38,7 @@ typedef struct itx_gen_params {
     int32_t  initially_thinking;   // 1 表示 prompt 末尾已打开 <think>，0 表示未打开
 } itx_gen_params;
 
-/// 流式 token 回调。返回 0 继续生成，返回非 0 立刻中止生成。
+/// 流式 token 回调。空串用于每批解码前检查取消。返回 0 继续生成，返回非 0 立刻中止生成。
 typedef int32_t (*itx_token_callback)(const char *piece, int32_t piece_len, void *user_data);
 
 /// 加载 GGUF 并建好 context。失败返回 NULL。

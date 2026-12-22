@@ -164,7 +164,7 @@ enum ModelStore {
 
     /// 从文件选择器拿到的 URL 导入模型：保留源文件名（只做清洗），拷贝到 Documents，
     /// 同名文件先删除。返回 Documents 里的新 URL。
-    static func importModel(from source: URL) throws -> URL {
+    static func importModel(from source: URL, keepExisting: Bool = false) throws -> URL {
         let fileManager: FileManager = FileManager.default
         let directory: URL = documentsDirectory
         let fileName: String = sanitizedModelFileName(from: source.lastPathComponent)
@@ -183,6 +183,18 @@ enum ModelStore {
 
         if !fileManager.fileExists(atPath: directory.path) {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
+        }
+        if keepExisting && fileManager.fileExists(atPath: destination.path) {
+            // 服务模型和翻译模型共用 Documents，不覆盖正在使用的同名文件。
+            let stem = destination.deletingPathExtension().lastPathComponent
+            var index = 2
+            var candidate: URL
+            repeat {
+                candidate = directory.appendingPathComponent("\(stem)-\(index).gguf")
+                index += 1
+            } while fileManager.fileExists(atPath: candidate.path)
+            try fileManager.copyItem(at: source, to: candidate)
+            return candidate
         }
         if fileManager.fileExists(atPath: destination.path) {
             try fileManager.removeItem(at: destination)

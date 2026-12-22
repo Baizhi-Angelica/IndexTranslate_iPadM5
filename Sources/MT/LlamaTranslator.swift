@@ -19,7 +19,7 @@ private final class StreamCallbackBox {
 
     /// 把到达的字节按 UTF-8 边界拆出完整字符再回调给 Swift，避免多字节中文/emoji 拆半产生乱码。
     func accept(bytes: UnsafePointer<CChar>, length: Int32) -> Int32 {
-        guard length > 0 else { return 0 }
+        guard length > 0 else { return onPiece("") ? 0 : 1 }
         let raw = UnsafeBufferPointer(start: bytes, count: Int(length))
         for byte in raw {
             pendingBytes.append(UInt8(bitPattern: byte))
@@ -93,7 +93,7 @@ struct LlamaGenerationOptions: Sendable {
 /// 流式生成结果统计。
 struct LlamaStreamResult: Sendable {
     let timing: LlamaTiming
-    let aborted: Bool
+    let lengthLimited: Bool
     let thinkBudgetTriggered: Bool
 }
 
@@ -403,6 +403,7 @@ final class LlamaTranslator: @unchecked Sendable {
         let code: Int32 = prompt.withCString { promptPtr in
             itx_generate_stream(context, promptPtr, &cParams, cCallback, unmanaged.toOpaque(), &stats)
         }
+        if stats.aborted != 0 { throw CancellationError() }
         box.flushRemaining()
 
         guard code == 0 else {
@@ -414,7 +415,7 @@ final class LlamaTranslator: @unchecked Sendable {
                                  promptMS: stats.prompt_ms,
                                  genMS: stats.gen_ms)
         return LlamaStreamResult(timing: timing,
-                                 aborted: stats.aborted != 0,
+                                 lengthLimited: stats.length_limited != 0,
                                  thinkBudgetTriggered: stats.think_budget_triggered != 0)
     }
 

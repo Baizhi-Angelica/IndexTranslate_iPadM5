@@ -85,6 +85,7 @@ final class AppModel: ObservableObject {
     @Published var isReleasingLocales: Bool = false
     /// 释放识别语言后的简短结果反馈（供 ⓘ 面板就地显示）
     @Published var localeReleaseFeedback: String = ""
+    @Published private(set) var isImportingServerModel = false
     @Published var isDownloading: Bool = false
     @Published var downloadProgress: Double = 0
     /// 已下载 / 总字节数（服务器没给 Content-Length 时 total 为 0）
@@ -213,9 +214,10 @@ final class AppModel: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
-        lanServer.$isRunning
-            .sink { [weak self] _ in
-                self?.updateIdleTimer()
+        // @Published 在属性写入前通知订阅者，使用新值，避免读到上一次运行状态。
+        lanServer.$isRunning.combineLatest(lanServer.$isStarting)
+            .sink { [weak self] running, starting in
+                self?.updateIdleTimer(serverActive: running || starting)
             }
             .store(in: &cancellables)
         registerAudioSessionObservers()
@@ -239,8 +241,8 @@ final class AppModel: ObservableObject {
         updateIdleTimer()
     }
 
-    func updateIdleTimer() {
-        UIApplication.shared.isIdleTimerDisabled = isListening || isBurnInGuardActive || lanServer.isRunning
+    func updateIdleTimer(serverActive: Bool? = nil) {
+        UIApplication.shared.isIdleTimerDisabled = isListening || isBurnInGuardActive || (serverActive ?? (lanServer.isRunning || lanServer.isStarting))
     }
 
     var burnInStatusLine: String {
@@ -403,9 +405,13 @@ final class AppModel: ObservableObject {
 
     /// 切换当前模型：卸载旧模型 → 选中新文件 → 重新加载。
     /// 切换期间 statusText 显示「正在加载模型…」，加载完成由 loadModelIfNeeded 更新。
-    func switchModel(to name: String) {
+    func switchModel(to name: String, forceReload: Bool = false) {
+        guard !lanServer.isBusy, !isImportingServerModel else {
+            showStatusNotice("请先停止局域网服务或等待模型导入完成", duration: 4)
+            return
+        }
         guard !name.isEmpty, !isSwitchingModel, !isLoadingTask, !isDownloading, !isListening else { return }
-        if name == currentModelName, isModelReady {
+        if !forceReload, name == currentModelName, isModelReady {
             return
         }
         isSwitchingModel = true
@@ -431,6 +437,10 @@ final class AppModel: ObservableObject {
 
     /// 用户把 .gguf 放进 Documents 之后手动重新扫描。
     func rescanModel() {
+        guard !lanServer.isBusy, !isImportingServerModel else {
+            showStatusNotice("请先停止局域网服务或等待模型导入完成", duration: 4)
+            return
+        }
         guard !isModelReady, !isLoadingTask else { return }
         refreshModels()
         isLoadingModel = true
@@ -975,6 +985,10 @@ final class AppModel: ObservableObject {
 
     /// 多源下载：按顺序尝试 ModelScope → hf-mirror → HuggingFace，任一成功即可。
     func downloadModel(candidates: [String]) {
+        guard !lanServer.isBusy, !isImportingServerModel else {
+            showStatusNotice("请先停止局域网服务或等待模型导入完成", duration: 4)
+            return
+        }
         guard !isDownloading, !isListening else { return }
         guard !candidates.isEmpty else { return }
         isDownloading = true
@@ -1011,7 +1025,7 @@ final class AppModel: ObservableObject {
                 self.currentModelName = savedName
                 self.refreshModels()
                 if self.isModelReady {
-                    self.switchModel(to: savedName)
+                    self.switchModel(to: savedName, forceReload: true)
                 } else {
                     self.isLoadingModel = true
                     self.loadModelIfNeeded()
@@ -1031,6 +1045,10 @@ final class AppModel: ObservableObject {
 
     /// 文件选择器拿到的 URL 直接交给 ModelStore（安全作用域访问由它处理）。
     func importModel(url: URL) {
+        guard !lanServer.isBusy, !isImportingServerModel else {
+            showStatusNotice("请先停止局域网服务或等待模型导入完成", duration: 4)
+            return
+        }
         guard !isDownloading, !isLoadingTask, !isListening else { return }
         clearError()
         statusText = "正在导入模型…"
@@ -1048,7 +1066,7 @@ final class AppModel: ObservableObject {
                 self.currentModelName = importedName
                 self.refreshModels()
                 if self.isModelReady {
-                    self.switchModel(to: importedName)
+                    self.switchModel(to: importedName, forceReload: true)
                 } else {
                     self.isLoadingModel = true
                     self.loadModelIfNeeded()
@@ -1063,14 +1081,16 @@ final class AppModel: ObservableObject {
 
     /// 供「实验功能 → 局域网服务」导入任意 GGUF（如 4B/8B）：仅拷贝到 Documents 并选中给 server，不覆盖翻译模型。
     func importModelForServer(url: URL) {
-        guard !isDownloading, !lanServer.isRunning, !lanServer.isStarting else { return }
+        guard !isDownloading, !isLoadingModel, !lanServer.isBusy, !isImportingServerModel else { return }
+        isImportingServerModel = true
         let sourceURL: URL = url
         lanServer.errorMessage = ""
         lanServer.statusText = "正在导入 GGUF…"
         Task { @MainActor in
+            defer { self.isImportingServerModel = false }
             do {
                 let importedURL: URL = try await Task.detached {
-                    try ModelStore.importModel(from: sourceURL)
+                    try ModelStore.importModel(from: sourceURL, keepExisting: true)
                 }.value
                 let importedName = importedURL.lastPathComponent
                 self.refreshModels()

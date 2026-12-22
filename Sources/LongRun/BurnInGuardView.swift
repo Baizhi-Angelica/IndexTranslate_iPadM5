@@ -79,10 +79,7 @@ struct BurnInGuardView: View {
         .onAppear {
             startDate = Date()
             updateClock()
-            if dimBrightnessOnEnter {
-                savedBrightness = UIScreen.main.brightness
-                UIScreen.main.brightness = 0.01
-            }
+            dimIfNeeded()
             let t = Timer(timeInterval: 30.0, repeats: true) { _ in
                 updateClock()
             }
@@ -94,6 +91,9 @@ struct BurnInGuardView: View {
             clockTimer = nil
             restoreBrightness()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            dimIfNeeded()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             restoreBrightness()
         }
@@ -103,6 +103,13 @@ struct BurnInGuardView: View {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
         clockText = formatter.string(from: Date())
+    }
+
+    private func dimIfNeeded() {
+        guard dimBrightnessOnEnter, savedBrightness == nil,
+              UIApplication.shared.applicationState == .active else { return }
+        savedBrightness = UIScreen.main.brightness
+        UIScreen.main.brightness = 0.01
     }
 
     private func restoreBrightness() {

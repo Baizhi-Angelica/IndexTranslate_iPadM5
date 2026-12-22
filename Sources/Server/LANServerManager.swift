@@ -76,6 +76,7 @@ enum ServerThinkMode: String, CaseIterable, Identifiable {
 // MARK: - 跨线程共享状态盒（避免 @MainActor 隔离冲突）
 
 private struct ServerConfigSnapshot: Sendable {
+    let sessionID: UUID
     let modelPath: String
     let modelName: String
     let contextLength: Int32
@@ -99,6 +100,7 @@ private final class ServerSharedState: @unchecked Sendable {
         lock.lock()
         if let old = config {
             config = ServerConfigSnapshot(
+                sessionID: old.sessionID,
                 modelPath: old.modelPath,
                 modelName: old.modelName,
                 contextLength: old.contextLength,
@@ -156,6 +158,7 @@ final class LANServerManager: ObservableObject {
     // MARK: - 运行状态
 
     @Published var isRunning: Bool = false
+    @Published private(set) var isStopping = false
     @Published var isStarting: Bool = false
     @Published var statusText: String = "未启动"
     @Published var errorMessage: String = ""
@@ -208,6 +211,8 @@ final class LANServerManager: ObservableObject {
         }
     }
 
+    var isBusy: Bool { isStarting || isRunning || isStopping }
+
     var effectivePort: UInt16 {
         let trimmed = portText.trimmingCharacters(in: .whitespacesAndNewlines)
         if let val = UInt16(trimmed), val >= 1024 {
@@ -250,7 +255,7 @@ final class LANServerManager: ObservableObject {
         let trimmed = customContextText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let parsed: Int32?
         if trimmed.hasSuffix("k"), let num = Int32(trimmed.dropLast()) {
-            parsed = num * 1024
+            parsed = max(0, min(num, Self.maxContextLength / 1024)) * 1024
         } else {
             parsed = Int32(trimmed)
         }
@@ -321,7 +326,7 @@ final class LANServerManager: ObservableObject {
     // MARK: - 启停
 
     func startServer() async {
-        guard !isRunning, !isStarting else { return }
+        guard !isBusy else { return }
         applyCustomContextText()
         savePreferences()
         refreshLANIP()
@@ -366,6 +371,7 @@ final class LANServerManager: ObservableObject {
         }
 
         let snapshot = ServerConfigSnapshot(
+            sessionID: UUID(),
             modelPath: modelPath,
             modelName: targetEntry.name,
             contextLength: nCtx,
@@ -376,7 +382,7 @@ final class LANServerManager: ObservableObject {
         sharedState.setConfig(snapshot)
 
         if enableBackgroundAudioKeepAlive {
-            if let audioErr = BackgroundAudioKeeper.shared.start() {
+            if let audioErr = BackgroundAudioKeeper.shared.start(for: .server) {
                 appendLog("警告：\(audioErr)")
             } else {
                 appendLog("已开启静音音频保活")
@@ -384,7 +390,7 @@ final class LANServerManager: ObservableObject {
         }
 
         guard let nwPort = NWEndpoint.Port(rawValue: effectivePort) else {
-            isStarting = false
+            stopServer()
             errorMessage = "端口无效（请填写 1024–65535）"
             statusText = "端口无效"
             return
@@ -395,9 +401,9 @@ final class LANServerManager: ObservableObject {
             params.allowLocalEndpointReuse = true
             let nwListener = try NWListener(using: params, on: nwPort)
 
-            nwListener.stateUpdateHandler = { [weak self] newState in
-                Task { @MainActor [weak self] in
-                    guard let self = self else { return }
+            nwListener.stateUpdateHandler = { [weak self, weak nwListener] newState in
+                Task { @MainActor [weak self, weak nwListener] in
+                    guard let self, let nwListener, self.listener === nwListener else { return }
                     switch newState {
                     case .ready:
                         self.isStarting = false
@@ -430,21 +436,15 @@ final class LANServerManager: ObservableObject {
             self.listener = nwListener
             nwListener.start(queue: serverQueue)
         } catch {
-            isStarting = false
+            stopServer()
             errorMessage = "无法创建 TCP 监听：\(error.localizedDescription)"
             statusText = "启动失败"
-            engine.unload()
-            if enableBackgroundAudioKeepAlive {
-                BackgroundAudioKeeper.shared.stop()
-            }
-            if didPauseMainTranslator {
-                didPauseMainTranslator = false
-                onResumeMainTranslator?()
-            }
         }
     }
 
     func stopServer() {
+        guard !isStopping else { return }
+        isStopping = true
         listener?.cancel()
         listener = nil
         sharedState.setConfig(nil)
@@ -455,24 +455,26 @@ final class LANServerManager: ObservableObject {
         activeModelName = ""
         activeModelDescription = ""
         activeContextLength = 0
-        statusText = "已停止"
+        statusText = "正在释放模型…"
 
         if enableBackgroundAudioKeepAlive {
-            BackgroundAudioKeeper.shared.stop()
+            BackgroundAudioKeeper.shared.stop(for: .server)
         }
 
         let engineRef = self.engine
         let shouldResumeMain = didPauseMainTranslator
         didPauseMainTranslator = false
-        Task.detached {
+        // 等旧请求退出并完成卸载后才允许重启，避免旧任务释放新模型。
+        inferenceQueue.async { [weak self] in
             engineRef.unload()
-            if shouldResumeMain {
-                await MainActor.run { [weak self] in
-                    self?.onResumeMainTranslator?()
-                }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isStopping = false
+                self.statusText = "已停止"
+                self.appendLog("局域网服务已停止并释放模型内存")
+                if shouldResumeMain { self.onResumeMainTranslator?() }
             }
         }
-        appendLog("局域网服务已停止并释放模型内存")
     }
 
     func updateLiveSettingsIfRunning() {
@@ -529,19 +531,19 @@ final class LANServerManager: ObservableObject {
 
     private func registerLifecycleObservers() {
         let nc = NotificationCenter.default
-        lifecycleObservers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+        lifecycleObservers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sharedState.setInBackground(true)
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                self.sharedState.setInBackground(true)
                 if self.isRunning {
-                    self.appendLog("进入后台/锁屏（iOS 禁止后台 Metal GPU，建议切回前台开启防烧屏黑屏）")
+                    self.appendLog("App 暂时失去焦点，暂停接受 Metal 请求")
                 }
             }
         })
-        lifecycleObservers.append(nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+        lifecycleObservers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sharedState.setInBackground(false)
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                self.sharedState.setInBackground(false)
                 self.refreshLANIP()
                 if self.isRunning {
                     self.appendLog("返回前台，Metal GPU 推理可用")
@@ -615,14 +617,22 @@ final class LANServerManager: ObservableObject {
                     }
                 }
 
-                let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+                guard let contentLength = Int(headers["content-length"] ?? "0"),
+                      contentLength >= 0, contentLength <= 8 * 1024 * 1024 - bodyStart else {
+                    self.sendJSONResponse(on: connection, status: "400 Bad Request", object: ["error": ["message": "Invalid Content-Length"]])
+                    return
+                }
                 let currentBodyCount = acc.count - bodyStart
                 if currentBodyCount < contentLength && !isComplete {
                     self.receiveHTTPRequest(on: connection, buffer: acc)
                     return
                 }
 
-                let bodySlice = acc[bodyStart..<min(acc.count, bodyStart + contentLength)]
+                guard currentBodyCount >= contentLength else {
+                    self.sendJSONResponse(on: connection, status: "400 Bad Request", object: ["error": ["message": "Incomplete request body"]])
+                    return
+                }
+                let bodySlice = acc[bodyStart..<(bodyStart + contentLength)]
                 let req = HTTPRequestData(method: method, path: path, headers: headers, body: Data(bodySlice))
                 self.routeRequest(req, on: connection)
                 return
@@ -741,21 +751,24 @@ final class LANServerManager: ObservableObject {
         }
 
         let stream = (json["stream"] as? Bool) ?? false
-        let maxOut = Int32((json["max_output_tokens"] as? Int) ?? Int(config.defaultMaxOutputTokens))
+        guard let maxOut = Int32(exactly: (json["max_output_tokens"] as? Int) ?? Int(config.defaultMaxOutputTokens)), maxOut > 0 else {
+            sendJSONResponse(on: connection, status: "400 Bad Request", object: ["error": ["message": "Invalid output token limit"]])
+            return
+        }
         let temperature = Float((json["temperature"] as? Double) ?? 0.6)
         let topP = Float((json["top_p"] as? Double) ?? 0.95)
         let reasoningObj = json["reasoning"] as? [String: Any]
         let effectiveThink = ServerThinkMode.parse(reasoningObj?["effort"] as? String) ?? config.thinkMode
         let requestedModel = (json["model"] as? String) ?? config.modelName
 
-        inferenceQueue.async { [weak self] in
-            guard let self = self else {
+        inferenceQueue.async { [weak self, messages] in
+            guard let self, self.sharedState.snapshot().config?.sessionID == config.sessionID else {
                 connection.cancel()
                 return
             }
             self.runInferenceForResponses(messages: messages,
                                           requestedModel: requestedModel,
-                                          maxOutputTokens: max(16, min(maxOut, config.contextLength - 64)),
+                                          maxOutputTokens: min(maxOut, config.contextLength - 64),
                                           temperature: temperature,
                                           topP: topP,
                                           thinkMode: effectiveThink,
@@ -803,11 +816,6 @@ final class LANServerManager: ObservableObject {
         let msgID = "msg_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24)
         let createdAt = Int(Date().timeIntervalSince1970)
 
-        var clientDisconnected = false
-        connection.stateUpdateHandler = { state in
-            if case .cancelled = state { clientDisconnected = true }
-            if case .failed = state { clientDisconnected = true }
-        }
 
         if stream {
             let sseHeader = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
@@ -853,7 +861,8 @@ final class LANServerManager: ObservableObject {
 
             do {
                 let result = try engine.generateStream(prompt: prompt, options: options) { piece in
-                    if clientDisconnected { return false }
+                    guard self.canContinue(connection) else { return false }
+                    if piece.isEmpty { return true }
                     let events = parser.feed(piece)
                     for ev in events {
                         switch ev {
@@ -877,7 +886,7 @@ final class LANServerManager: ObservableObject {
                             ])
                         }
                     }
-                    return !clientDisconnected
+                    return self.canContinue(connection)
                 }
 
                 for ev in parser.finish() {
@@ -913,7 +922,7 @@ final class LANServerManager: ObservableObject {
                 let messageItem: [String: Any] = [
                     "id": msgID,
                     "type": "message",
-                    "status": "completed",
+                    "status": result.lengthLimited ? "incomplete" : "completed",
                     "role": "assistant",
                     "content": [["type": "output_text", "text": trimmedAnswer, "annotations": []]],
                 ]
@@ -931,8 +940,9 @@ final class LANServerManager: ObservableObject {
                     answerText: trimmedAnswer,
                     result: result
                 )
-                sendSSEEvent(on: connection, event: "response.completed", payload: [
-                    "type": "response.completed",
+                let event = result.lengthLimited ? "response.incomplete" : "response.completed"
+                sendSSEEvent(on: connection, event: event, payload: [
+                    "type": event,
                     "response": completedResponse,
                 ])
                 recordMetrics(endpoint: "/v1/responses (SSE)", result: result)
@@ -952,14 +962,15 @@ final class LANServerManager: ObservableObject {
             var fullReasoningText = ""
             do {
                 let result = try engine.generateStream(prompt: prompt, options: options) { piece in
-                    if clientDisconnected { return false }
+                    guard self.canContinue(connection) else { return false }
+                    if piece.isEmpty { return true }
                     for ev in parser.feed(piece) {
                         switch ev {
                         case .reasoning(let d): fullReasoningText += d
                         case .answer(let d):    fullOutputText += d
                         }
                     }
-                    return !clientDisconnected
+                    return self.canContinue(connection)
                 }
                 for ev in parser.finish() {
                     switch ev {
@@ -1002,16 +1013,16 @@ final class LANServerManager: ObservableObject {
         outputItems.append([
             "id": msgID,
             "type": "message",
-            "status": "completed",
+            "status": result.lengthLimited ? "incomplete" : "completed",
             "role": "assistant",
             "content": [["type": "output_text", "text": answerText, "annotations": []]],
         ])
         let totalTokens = Int(result.timing.promptTokens + result.timing.genTokens)
-        return [
+        var response: [String: Any] = [
             "id": respID,
             "object": "response",
             "created_at": createdAt,
-            "status": "completed",
+            "status": result.lengthLimited ? "incomplete" : "completed",
             "model": model,
             "output": outputItems,
             "output_text": answerText,
@@ -1026,6 +1037,10 @@ final class LANServerManager: ObservableObject {
                 "backend": "metal",
             ],
         ]
+        if result.lengthLimited {
+            response["incomplete_details"] = ["reason": "max_output_tokens"]
+        }
+        return response
     }
 
     // MARK: - OpenAI Chat Completions API (/v1/chat/completions)
@@ -1048,20 +1063,23 @@ final class LANServerManager: ObservableObject {
         }
 
         let stream = (json["stream"] as? Bool) ?? false
-        let maxOut = Int32((json["max_completion_tokens"] as? Int) ?? (json["max_tokens"] as? Int) ?? Int(config.defaultMaxOutputTokens))
+        guard let maxOut = Int32(exactly: (json["max_completion_tokens"] as? Int) ?? (json["max_tokens"] as? Int) ?? Int(config.defaultMaxOutputTokens)), maxOut > 0 else {
+            sendJSONResponse(on: connection, status: "400 Bad Request", object: ["error": ["message": "Invalid output token limit"]])
+            return
+        }
         let temperature = Float((json["temperature"] as? Double) ?? 0.6)
         let topP = Float((json["top_p"] as? Double) ?? 0.95)
         let effectiveThink = ServerThinkMode.parse(json["reasoning_effort"] as? String) ?? config.thinkMode
         let requestedModel = (json["model"] as? String) ?? config.modelName
 
-        inferenceQueue.async { [weak self] in
-            guard let self = self else {
+        inferenceQueue.async { [weak self, messages] in
+            guard let self, self.sharedState.snapshot().config?.sessionID == config.sessionID else {
                 connection.cancel()
                 return
             }
             self.runInferenceForChatCompletions(messages: messages,
                                                 requestedModel: requestedModel,
-                                                maxOutputTokens: max(16, min(maxOut, config.contextLength - 64)),
+                                                maxOutputTokens: min(maxOut, config.contextLength - 64),
                                                 temperature: temperature,
                                                 topP: topP,
                                                 thinkMode: effectiveThink,
@@ -1107,11 +1125,6 @@ final class LANServerManager: ObservableObject {
 
         let chatID = "chatcmpl-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24)
         let createdAt = Int(Date().timeIntervalSince1970)
-        var clientDisconnected = false
-        connection.stateUpdateHandler = { state in
-            if case .cancelled = state { clientDisconnected = true }
-            if case .failed = state { clientDisconnected = true }
-        }
 
         if stream {
             let sseHeader = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
@@ -1120,7 +1133,8 @@ final class LANServerManager: ObservableObject {
             let parser = ThinkStreamSplitter(initiallyThinking: initiallyThinking)
             do {
                 let result = try engine.generateStream(prompt: prompt, options: options) { piece in
-                    if clientDisconnected { return false }
+                    guard self.canContinue(connection) else { return false }
+                    if piece.isEmpty { return true }
                     for ev in parser.feed(piece) {
                         var delta: [String: Any] = [:]
                         switch ev {
@@ -1135,7 +1149,7 @@ final class LANServerManager: ObservableObject {
                             "choices": [["index": 0, "delta": delta, "finish_reason": NSNull()]],
                         ])
                     }
-                    return !clientDisconnected
+                    return self.canContinue(connection)
                 }
                 for ev in parser.finish() {
                     var delta: [String: Any] = [:]
@@ -1156,7 +1170,7 @@ final class LANServerManager: ObservableObject {
                     "object": "chat.completion.chunk",
                     "created": createdAt,
                     "model": requestedModel,
-                    "choices": [["index": 0, "delta": [:], "finish_reason": "stop"]],
+                    "choices": [["index": 0, "delta": [:], "finish_reason": result.lengthLimited ? "length" : "stop"]],
                 ])
                 sendChunkSync(on: connection, data: Data("data: [DONE]\n\n".utf8))
                 recordMetrics(endpoint: "/v1/chat/completions (SSE)", result: result)
@@ -1173,14 +1187,15 @@ final class LANServerManager: ObservableObject {
             var reasoning = ""
             do {
                 let result = try engine.generateStream(prompt: prompt, options: options) { piece in
-                    if clientDisconnected { return false }
+                    guard self.canContinue(connection) else { return false }
+                    if piece.isEmpty { return true }
                     for ev in parser.feed(piece) {
                         switch ev {
                         case .reasoning(let d): reasoning += d
                         case .answer(let d):    answer += d
                         }
                     }
-                    return !clientDisconnected
+                    return self.canContinue(connection)
                 }
                 for ev in parser.finish() {
                     switch ev {
@@ -1201,7 +1216,7 @@ final class LANServerManager: ObservableObject {
                     "object": "chat.completion",
                     "created": createdAt,
                     "model": requestedModel,
-                    "choices": [["index": 0, "message": messageObj, "finish_reason": "stop"]],
+                    "choices": [["index": 0, "message": messageObj, "finish_reason": result.lengthLimited ? "length" : "stop"]],
                     "usage": [
                         "prompt_tokens": Int(result.timing.promptTokens),
                         "completion_tokens": Int(result.timing.genTokens),
@@ -1217,6 +1232,15 @@ final class LANServerManager: ObservableObject {
     }
 
     // MARK: - 前台 Metal 安全门控
+
+    nonisolated private func canContinue(_ connection: NWConnection) -> Bool {
+        let state = sharedState.snapshot()
+        guard state.config != nil, !state.inBackground else { return false }
+        switch connection.state {
+        case .cancelled, .failed: return false
+        default: return true
+        }
+    }
 
     /// iOS 禁止后台/锁屏状态提交 Metal GPU 指令。若 App 处于后台，直接返回 503 提示而非触发系统强杀。
     nonisolated private func checkForegroundMetalAvailable() -> String? {
@@ -1314,7 +1338,7 @@ final class LANServerManager: ObservableObject {
         connection.send(content: data, completion: .contentProcessed { _ in
             sem.signal()
         })
-        _ = sem.wait(timeout: .now() + 5.0)
+        if sem.wait(timeout: .now() + 5.0) == .timedOut { connection.cancel() }
     }
 
     nonisolated private func sendRawAndClose(on connection: NWConnection, data: Data) {

@@ -445,12 +445,22 @@ int32_t itx_generate_stream(itx_context *handle,
         return -5;
     }
 
+    if (callback("", 0, user_data)) {
+        llama_sampler_free(sampler);
+        if (stats) stats->aborted = 1;
+        return 0;
+    }
     llama_memory_clear(llama_get_memory(handle->ctx), true);
 
     const int64_t t_prompt_start = llama_time_us();
 
     const int32_t chunk = 512;
     for (int32_t off = 0; off < n_prompt; off += chunk) {
+        if (callback("", 0, user_data)) {
+            llama_sampler_free(sampler);
+            if (stats) stats->aborted = 1;
+            return 0;
+        }
         int32_t len = n_prompt - off;
         if (len > chunk) {
             len = chunk;
@@ -475,7 +485,12 @@ int32_t itx_generate_stream(itx_context *handle,
     size_t tail_len = 0;
 
     int32_t n_gen = 0;
-    for (int32_t i = 0; i < max_tokens; i++) {
+    bool length_limited = false;
+    while (n_gen < max_tokens) {
+        if (callback("", 0, user_data)) {
+            aborted = true;
+            break;
+        }
         // Low Think 预算控制：若模型仍在 <think> 内且已达预算，注入 "\n</think>\n\n" 迫使转入最终回答
         if (in_think && think_budget > 0 && think_tokens >= think_budget) {
             const char *close_str = "\n</think>\n\n";
@@ -483,17 +498,28 @@ int32_t itx_generate_stream(itx_context *handle,
             llama_token close_tokens[16];
             int32_t n_close = llama_tokenize(handle->vocab, close_str, close_len,
                                              close_tokens, 16, false, true);
-            if (n_close > 0 && n_close <= 16) {
-                if (callback(close_str, close_len, user_data) != 0) {
-                    aborted = true;
-                    break;
-                }
-                struct llama_batch cbatch = llama_batch_get_one(close_tokens, n_close);
-                if (llama_decode(handle->ctx, cbatch) != 0) {
-                    break;
-                }
-                n_gen += n_close;
+            if (n_close <= 0 || n_close > 16) {
+                llama_sampler_free(sampler);
+                return -2;
             }
+            if (n_close > max_tokens - n_gen) {
+                length_limited = true;
+                break;
+            }
+            if (callback(close_str, close_len, user_data) != 0) {
+                aborted = true;
+                break;
+            }
+            struct llama_batch cbatch = llama_batch_get_one(close_tokens, n_close);
+            if (callback("", 0, user_data)) {
+                aborted = true;
+                break;
+            }
+            if (llama_decode(handle->ctx, cbatch) != 0) {
+                llama_sampler_free(sampler);
+                return -4;
+            }
+            n_gen += n_close;
             in_think = false;
             budget_triggered = true;
             continue;
@@ -545,9 +571,15 @@ int32_t itx_generate_stream(itx_context *handle,
         }
 
         n_gen++;
+        if (n_gen == max_tokens) break;
+        if (callback("", 0, user_data)) {
+            aborted = true;
+            break;
+        }
         struct llama_batch batch = llama_batch_get_one(&token, 1);
         if (llama_decode(handle->ctx, batch) != 0) {
-            break;
+            llama_sampler_free(sampler);
+            return -4;
         }
     }
 
@@ -559,6 +591,7 @@ int32_t itx_generate_stream(itx_context *handle,
         stats->gen_tokens             = n_gen;
         stats->prompt_ms              = (int32_t)((t_gen_start - t_prompt_start) / 1000);
         stats->gen_ms                 = (int32_t)((t_end - t_gen_start) / 1000);
+        stats->length_limited         = length_limited || n_gen >= max_tokens;
         stats->aborted                = aborted ? 1 : 0;
         stats->think_budget_triggered = budget_triggered ? 1 : 0;
     }

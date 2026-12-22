@@ -106,7 +106,7 @@ final class LongRunDiagnostics: ObservableObject {
 
     func startProbe() {
         guard !isProbeRunning else { return }
-        if let err = BackgroundAudioKeeper.shared.start() {
+        if let err = BackgroundAudioKeeper.shared.start(for: .probe) {
             probeSummary = "探针启动失败：\(err)"
             return
         }
@@ -134,15 +134,13 @@ final class LongRunDiagnostics: ObservableObject {
         probeTimer = timer
     }
 
-    func stopProbe(keepAudioAlive: Bool) {
+    func stopProbe() {
         guard isProbeRunning else { return }
         probeTimer?.invalidate()
         probeTimer = nil
         isProbeRunning = false
 
-        if !keepAudioAlive {
-            BackgroundAudioKeeper.shared.stop()
-        }
+        BackgroundAudioKeeper.shared.stop(for: .probe)
 
         let survived = probeMaxGapSeconds < 5.0 && (probeBackgroundSeconds >= 10 || probeLockSeconds >= 10)
         let verdict: String

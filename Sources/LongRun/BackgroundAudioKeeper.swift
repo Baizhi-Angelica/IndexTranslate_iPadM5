@@ -22,7 +22,9 @@ final class BackgroundAudioKeeper: @unchecked Sendable {
     private let lock = NSLock()
     private var engine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
-    private var isRequested: Bool = false
+    enum Owner { case server, probe }
+    private var owners: Set<Owner> = []
+    private var isRequested: Bool { !owners.isEmpty }
     private var isSuspendedForASR: Bool = false
     private var isEngineRunning: Bool = false
     private var observersRegistered: Bool = false
@@ -39,9 +41,9 @@ final class BackgroundAudioKeeper: @unchecked Sendable {
 
     /// 请求开启后台静音保活。返回 nil 表示成功，返回字符串表示错误信息。
     @discardableResult
-    func start() -> String? {
+    func start(for owner: Owner) -> String? {
         lock.lock()
-        isRequested = true
+        owners.insert(owner)
         if isSuspendedForASR {
             lock.unlock()
             return nil
@@ -51,13 +53,19 @@ final class BackgroundAudioKeeper: @unchecked Sendable {
             return nil
         }
         lock.unlock()
-        return startEngineLocked()
+        let error = startEngineLocked()
+        if error != nil { stop(for: owner) }
+        return error
     }
 
     /// 停止后台静音保活。
-    func stop() {
+    func stop(for owner: Owner) {
         lock.lock()
-        isRequested = false
+        owners.remove(owner)
+        guard owners.isEmpty else {
+            lock.unlock()
+            return
+        }
         let wasRunning = isEngineRunning
         let currentEngine = engine
         engine = nil
