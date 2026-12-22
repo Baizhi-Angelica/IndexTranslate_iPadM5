@@ -40,12 +40,13 @@ struct ExperimentalServerView: View {
         .navigationTitle("实验功能")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            model.refreshModels()
+            server.availableModels = ModelStore.listServerModels()
             server.refreshLANIP()
-            server.syncDefaultModelIfNeeded(availableModels: model.models,
+            server.syncDefaultModelIfNeeded(availableModels: server.availableModels,
                                             currentTranslatorModel: model.currentModelName)
-            diagnostics.refreshHardwareTelemetry()
+            diagnostics.startTelemetryTimer()
         }
+        .onDisappear { diagnostics.stopTelemetryTimer() }
         .fileImporter(isPresented: $showFileImporter,
                       allowedContentTypes: [UTType.data],
                       allowsMultipleSelection: false) { result in
@@ -120,7 +121,7 @@ struct ExperimentalServerView: View {
                 .foregroundStyle(Color.white)
             }
             .buttonStyle(.plain)
-            .disabled(server.isStarting || server.isStopping || (!server.isRunning && (model.isListening || model.isDownloading || model.isLoadingModel || model.isImportingServerModel)))
+            .disabled(server.isStarting || server.isStopping || (!server.isRunning && (model.isListening || model.isStartingListening || model.isDownloading || model.isLoadingModel || model.isImportingServerModel)))
 
             if server.isRunning {
                 VStack(alignment: .leading, spacing: 8) {
@@ -254,13 +255,16 @@ struct ExperimentalServerView: View {
                 .disabled(server.isBusy || model.isImportingServerModel)
             }
 
-            if model.models.isEmpty {
-                Text("Documents 目录下暂无 .gguf 文件。可通过上方「导入 GGUF」或在「文件」App 拖入任意 Qwen3 / Qwen3.5 4B / 8B 等 GGUF 模型。")
+            Text("服务模型请导入或放到 Documents/ServerModels，避免被自动选作翻译模型。服务运行时保持常亮。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if server.availableModels.isEmpty {
+                Text("暂无 .gguf 文件，请先导入模型。")
                     .font(.system(size: 13))
                     .foregroundStyle(Color.secondary)
             } else {
                 VStack(spacing: 8) {
-                    ForEach(model.models) { entry in
+                    ForEach(server.availableModels) { entry in
                         let isSelected = (server.selectedModelName == entry.name)
                         Button {
                             server.selectedModelName = entry.name
@@ -293,7 +297,7 @@ struct ExperimentalServerView: View {
                     }
                 }
 
-                if let selectedEntry = model.models.first(where: { $0.name == server.selectedModelName }) {
+                if let selectedEntry = server.availableModels.first(where: { $0.name == server.selectedModelName }) {
                     let assessment = diagnostics.memoryAssessment(forModelBytes: selectedEntry.sizeBytes,
                                                                   contextLength: server.contextLength)
                     HStack(alignment: .top, spacing: 6) {

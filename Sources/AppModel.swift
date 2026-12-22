@@ -130,7 +130,7 @@ final class AppModel: ObservableObject {
     // MARK: 实验功能：局域网 llama.cpp 服务 / 防烧屏 / 长程探测
 
     let lanServer: LANServerManager = LANServerManager()
-    let longRunDiagnostics: LongRunDiagnostics = LongRunDiagnostics()
+    lazy var longRunDiagnostics: LongRunDiagnostics = LongRunDiagnostics()
 
     /// OLED 防烧屏纯黑遮罩是否激活
     @Published var isBurnInGuardActive: Bool = false
@@ -182,6 +182,9 @@ final class AppModel: ObservableObject {
     private var lastLevelUpdateAt: TimeInterval = 0
     /// 音频会话中断监听 token
     private var audioSessionObservers: [NSObjectProtocol] = []
+    private var displayActive = false
+    private var idleDeadline = ContinuousClock.now
+    private var idleTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
     /// 长程对话转写缓存上限（字符数），防止数小时会议导致内存与重排开销无限增长
     private static let maxTranscriptChars: Int = 4000
@@ -224,6 +227,7 @@ final class AppModel: ObservableObject {
     }
 
     deinit {
+        idleTask?.cancel()
         for token in audioSessionObservers {
             NotificationCenter.default.removeObserver(token)
         }
@@ -238,11 +242,40 @@ final class AppModel: ObservableObject {
 
     func exitBurnInGuard() {
         isBurnInGuardActive = false
-        updateIdleTimer()
+        noteInput()
     }
 
-    func updateIdleTimer(serverActive: Bool? = nil) {
-        UIApplication.shared.isIdleTimerDisabled = isListening || isBurnInGuardActive || (serverActive ?? (lanServer.isRunning || lanServer.isStarting))
+    func setDisplayActive(_ active: Bool) {
+        displayActive = active
+        if active {
+            noteInput()
+        } else {
+            idleTask?.cancel()
+            idleTask = nil
+            updateIdleTimer()
+        }
+    }
+
+    // 每次有效输入只延后截止时间。静音电平、遥测和页面微移都不续期。
+    func noteInput() {
+        guard displayActive else { return }
+        idleDeadline = .now + .seconds(300)
+        guard idleTask == nil else { return }
+        updateIdleTimer()
+        idleTask = Task { @MainActor [weak self] in
+            while let deadline = self?.idleDeadline, deadline > .now {
+                do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            self?.idleTask = nil
+            self?.updateIdleTimer()
+        }
+    }
+
+    private func updateIdleTimer(serverActive: Bool? = nil) {
+        let hosting = serverActive ?? (lanServer.isRunning || lanServer.isStarting)
+        UIApplication.shared.isIdleTimerDisabled = displayActive &&
+            (isBurnInGuardActive || hosting || idleDeadline > .now)
     }
 
     var burnInStatusLine: String {
@@ -623,9 +656,11 @@ final class AppModel: ObservableObject {
                 }
                 combined += trimmed
             }
+            if combined != transcript && itxHasMeaningfulText(trimmed) { noteInput() }
             transcript = combined
 
         case let .final(localeID, text):
+            if itxHasMeaningfulText(text) { noteInput() }
             handleFinal(localeID: localeID, text: text)
 
         case let .level(value):
@@ -1079,7 +1114,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 供「实验功能 → 局域网服务」导入任意 GGUF（如 4B/8B）：仅拷贝到 Documents 并选中给 server，不覆盖翻译模型。
+    /// 供「实验功能 → 局域网服务」导入任意 GGUF（如 4B/8B）：拷贝到独立子目录并选中给 server，不覆盖翻译模型。
     func importModelForServer(url: URL) {
         guard !isDownloading, !isLoadingModel, !lanServer.isBusy, !isImportingServerModel else { return }
         isImportingServerModel = true
@@ -1089,11 +1124,10 @@ final class AppModel: ObservableObject {
         Task { @MainActor in
             defer { self.isImportingServerModel = false }
             do {
-                let importedURL: URL = try await Task.detached {
-                    try ModelStore.importModel(from: sourceURL, keepExisting: true)
+                let importedName = try await Task.detached {
+                    try ModelStore.importServerModel(from: sourceURL)
                 }.value
-                let importedName = importedURL.lastPathComponent
-                self.refreshModels()
+                self.lanServer.availableModels = ModelStore.listServerModels()
                 self.lanServer.selectedModelName = importedName
                 self.lanServer.savePreferences()
                 self.lanServer.statusText = "已导入：\(importedName)"

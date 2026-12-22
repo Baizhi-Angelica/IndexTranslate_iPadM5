@@ -35,6 +35,7 @@ struct ContentView: View {
 
     private static let translationBottomID: String = "translationBottomAnchor"
 
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model: AppModel = AppModel()
 
     @State private var showInfoSheet: Bool = false
@@ -78,6 +79,7 @@ struct ContentView: View {
             .padding(.bottom, isCompact ? 12 : 16)
             .frame(maxWidth: 1100)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .modifier(TranslationPixelShift(hidden: model.isBurnInGuardActive || showInfoSheet))
 
             if model.isBurnInGuardActive {
                 BurnInGuardView(
@@ -91,6 +93,16 @@ struct ContentView: View {
                 .transition(.opacity)
                 .zIndex(100)
             }
+        }
+        .background(InputObserver(onInput: model.noteInput))
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            model.setDisplayActive(phase == .active)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextView.textDidChangeNotification)) { _ in
+            model.noteInput()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidChangeNotification)) { _ in
+            model.noteInput()
         }
         .sheet(isPresented: $showInfoSheet) {
             InfoSheet(model: model)
@@ -145,16 +157,6 @@ struct ContentView: View {
             }
 
             Spacer(minLength: 12)
-
-            Button {
-                model.enterBurnInGuard()
-            } label: {
-                Image(systemName: "moon.circle")
-                    .font(.system(size: 24, weight: .regular))
-                    .foregroundStyle(model.lanServer.isRunning ? Color.green : Color.secondary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("进入 OLED 防烧屏纯黑模式")
 
             Button {
                 showInfoSheet = true
@@ -668,6 +670,7 @@ private struct InfoSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
+    @AppStorage("followSystemAppearance") private var followSystemAppearance = false
     @State private var didCopyDiagnostics: Bool = false
     @State private var copyToken: Int = 0
 
@@ -694,8 +697,12 @@ private struct InfoSheet: View {
                     // 翻译需求：一级菜单只显示已选/已输入的内容，点进二级页面选择或输入
                     instructionSection
 
-                    // 实验功能：局域网 llama.cpp 服务 / OLED 防烧屏 / 长程锁屏探测
-                    experimentalSection
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("外观跟随系统", isOn: $followSystemAppearance)
+                        Text("翻译界面每分钟轻移一次。连续 5 分钟无操作且无新语音文字时，恢复系统自动锁屏。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
 
                     // 模型：当前选择、引导、已安装列表、下载
                 VStack(alignment: .leading, spacing: 8) {
@@ -864,6 +871,8 @@ private struct InfoSheet: View {
                           value: supportedLocalesPreview)
 
                 reservedLocalesSection
+
+                experimentalSection
 
                 infoBlock(title: "最近一次性能",
                           value: model.metrics.isEmpty ? "暂无" : model.metrics)

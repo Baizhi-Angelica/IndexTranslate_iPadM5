@@ -2,7 +2,7 @@
 //  ModelStore.swift
 //  IndexTranslate
 //
-//  GGUF 模型的定位 / 导入 / 下载。模型统一放在 App 沙盒的 Documents 根目录。
+//  GGUF 模型的定位 / 导入 / 下载。翻译模型放在 Documents 根目录，实验服务导入到 ServerModels 子目录。
 //  Documents 里可以同时放多个 .gguf（Q4_K_M / Q8_0 ...）：
 //  默认用哪个由 UserDefaults 的 ITXSelectedModel 决定；没选就取体积最大的。
 //
@@ -14,7 +14,7 @@ import Foundation
 /// Documents 里的一个 GGUF 模型。
 struct ModelEntry: Identifiable, Equatable {
     let url: URL
-    /// 文件名（lastPathComponent，也是 Documents 里的唯一名）
+    /// 相对 Documents 的路径，兼作模型 ID
     let name: String
     let sizeBytes: Int64
 
@@ -86,9 +86,21 @@ enum ModelStore {
     // MARK: - 多模型列表与选择
 
     /// Documents 下所有 .gguf，按体积降序（同体积按文件名升序，保证顺序稳定）。
+    private static let serverFolder = "ServerModels"
+    private static var serverDirectory: URL {
+        documentsDirectory.appendingPathComponent(serverFolder, isDirectory: true)
+    }
+
     static func listModels() -> [ModelEntry] {
+        listModels(in: documentsDirectory, prefix: "")
+    }
+
+    static func listServerModels() -> [ModelEntry] {
+        listModels(in: serverDirectory, prefix: serverFolder + "/") + listModels()
+    }
+
+    private static func listModels(in directory: URL, prefix: String) -> [ModelEntry] {
         let fileManager: FileManager = FileManager.default
-        let directory: URL = documentsDirectory
 
         let keys: [URLResourceKey] = [.fileSizeKey, .isRegularFileKey]
         guard let entries: [URL] = try? fileManager.contentsOfDirectory(at: directory,
@@ -109,7 +121,7 @@ enum ModelStore {
             }
             let fileSize: Int64 = Int64(values?.fileSize ?? 0)
             models.append(ModelEntry(url: entry,
-                                     name: entry.lastPathComponent,
+                                     name: prefix + entry.lastPathComponent,
                                      sizeBytes: fileSize))
         }
 
@@ -162,11 +174,14 @@ enum ModelStore {
 
     // MARK: - 导入
 
-    /// 从文件选择器拿到的 URL 导入模型：保留源文件名（只做清洗），拷贝到 Documents，
-    /// 同名文件先删除。返回 Documents 里的新 URL。
-    static func importModel(from source: URL, keepExisting: Bool = false) throws -> URL {
+    static func importServerModel(from source: URL) throws -> String {
+        let url = try importModel(from: source, forServer: true)
+        return serverFolder + "/" + url.lastPathComponent
+    }
+
+    static func importModel(from source: URL, forServer: Bool = false) throws -> URL {
         let fileManager: FileManager = FileManager.default
-        let directory: URL = documentsDirectory
+        let directory: URL = forServer ? serverDirectory : documentsDirectory
         let fileName: String = sanitizedModelFileName(from: source.lastPathComponent)
         let destination: URL = directory.appendingPathComponent(fileName, isDirectory: false)
 
@@ -184,8 +199,8 @@ enum ModelStore {
         if !fileManager.fileExists(atPath: directory.path) {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: nil)
         }
-        if keepExisting && fileManager.fileExists(atPath: destination.path) {
-            // 服务模型和翻译模型共用 Documents，不覆盖正在使用的同名文件。
+        if forServer && fileManager.fileExists(atPath: destination.path) {
+            // 保留之前导入的同名模型。
             let stem = destination.deletingPathExtension().lastPathComponent
             var index = 2
             var candidate: URL

@@ -45,7 +45,6 @@ final class LongRunDiagnostics: ObservableObject {
     init() {
         refreshHardwareTelemetry()
         registerSystemObservers()
-        startTelemetryTimer()
     }
 
     deinit {
@@ -81,7 +80,6 @@ final class LongRunDiagnostics: ObservableObject {
 
     /// 评估选中模型文件大小 + 上下文 KV Cache 相对当前剩余 Jetsam 内存的风险。
     func memoryAssessment(forModelBytes bytes: Int64, contextLength: Int32 = 8192) -> (level: String, detail: String) {
-        refreshHardwareTelemetry()
         guard availableMemoryBytes > 0, bytes > 0 else {
             return ("未知", "无法读取当前可用内存。")
         }
@@ -219,7 +217,14 @@ final class LongRunDiagnostics: ObservableObject {
 
     // MARK: - 系统通知
 
-    private func startTelemetryTimer() {
+    func stopTelemetryTimer() {
+        telemetryTimer?.invalidate()
+        telemetryTimer = nil
+    }
+
+    func startTelemetryTimer() {
+        guard telemetryTimer == nil else { return }
+        refreshHardwareTelemetry()
         let timer = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshHardwareTelemetry()

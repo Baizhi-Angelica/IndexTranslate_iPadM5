@@ -157,6 +157,7 @@ final class LANServerManager: ObservableObject {
 
     // MARK: - 运行状态
 
+    @Published var availableModels: [ModelEntry] = []
     @Published var isRunning: Bool = false
     @Published private(set) var isStopping = false
     @Published var isStarting: Bool = false
@@ -332,9 +333,10 @@ final class LANServerManager: ObservableObject {
         refreshLANIP()
         errorMessage = ""
 
-        let models = ModelStore.listModels()
-        guard let targetEntry = models.first(where: { $0.name == selectedModelName }) ?? models.first else {
-            errorMessage = "Documents 里还没有可用的 .gguf 模型，请先下载或导入。"
+        let models = ModelStore.listServerModels()
+        availableModels = models
+        guard let targetEntry = models.first(where: { $0.name == selectedModelName }) else {
+            errorMessage = "未找到所选模型，请重新选择或导入 .gguf 文件。"
             statusText = "未找到模型"
             return
         }
@@ -684,7 +686,7 @@ final class LANServerManager: ObservableObject {
             ])
 
         case ("GET", "/v1/models"), ("GET", "/models"):
-            let allModels = ModelStore.listModels()
+            let allModels = ModelStore.listServerModels()
             let nowTS = Int(Date().timeIntervalSince1970)
             let items: [[String: Any]] = allModels.map { entry in
                 [
