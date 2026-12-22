@@ -26,8 +26,8 @@
 在 ⓘ → 实验功能中选择模型和上下文，启动后复制地址。服务需要保持前台，可开启黑屏挂机，双击退出。日常翻译沿用原有缓存配置。服务默认会暂时卸载翻译模型，停服后恢复。
 
 - 自带模型可直接选。服务专用 GGUF 请从实验面板导入，或放在 `Documents/ServerModels`。
-- 服务默认启用 Q8_0 KV 缓存和 Flash Attention。遇到兼容性问题可停服关闭开关，恢复 FP16 缓存和自动选择。上下文最多 65536 token，实际可用长度取决于设备和模型。
-- `GET /health` 的 `available_memory_before_load_mb` 与 `available_memory_mb` 分别为加载前、查询时的进程可用余量（MiB）。这个值会动态变化。两次读数之差不能精确代表 KV 占用。
+- 服务默认启用 Q8_0 KV 缓存和 Flash Attention。遇到兼容性问题可停服关闭开关，恢复 FP16 缓存和自动选择。上下文最多 131072 token，输出上限 32768 token，输入和输出共享上下文。新安装默认输出上限 4096，升级保留原设置。
+- `GET /health` 的 `available_memory_before_load_mb` 与 `available_memory_mb` 分别为加载前、查询时的进程可用余量（MiB）。这个值会动态变化。两次读数之差不能精确代表 KV 占用。对支持的 GGUF 模型，面板按全注意力层数 × KV 头数 × (K 维度 + V 维度) × 上下文长度估算缓存元素数。FP16 每元素 2 字节，Q8_0 每 32 个元素 34 字节。
 - 文本接口支持 `GET /v1/models`、`POST /v1/responses` 和 `POST /v1/chat/completions`。Low 和 Medium 最多用一半可用输出预算思考，上限各为 256 和 1024 token。请求上限不超过 32 时，这两档改为直出。翻译建议传 `reasoning: {"effort":"none"}`（Responses）或 `reasoning_effort: "none"`（Chat Completions）。
 
 ## 特性

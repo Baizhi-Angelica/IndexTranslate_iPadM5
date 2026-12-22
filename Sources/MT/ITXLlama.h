@@ -18,6 +18,15 @@ extern "C" {
 
 typedef struct itx_context itx_context;
 
+typedef struct itx_kv_layout {
+    uint32_t trained_context;
+    uint64_t f16_bytes_per_token;
+    uint64_t q8_bytes_per_token;
+} itx_kv_layout;
+
+/// 未知架构或缺失维度时每 token 字节数为 0。
+itx_kv_layout itx_read_kv_layout(const char *path);
+
 typedef struct itx_stats {
     int32_t prompt_tokens;
     int32_t gen_tokens;

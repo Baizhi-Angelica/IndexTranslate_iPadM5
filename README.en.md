@@ -33,7 +33,7 @@ The model is [IndexTeam / bilibili's Index-Translate-2B](https://huggingface.co/
 
 Open ⓘ → 实验功能, choose a model and context size, start the server and copy its URL. Keep the app in the foreground. Double-tap to exit the optional black screen. By default, the server unloads the translator and restores it on stop. Import server-only GGUF files in this panel or place them under `Documents/ServerModels`.
 
-- The server defaults to Q8_0 KV and Flash Attention. Stop it and turn the switch off for FP16 KV with automatic attention selection. Context is capped at 65,536 tokens and depends on available memory. Regular translation retains its original settings.
+- The server defaults to Q8_0 KV and Flash Attention. Stop it and turn the switch off for FP16 KV with automatic attention selection. Context supports up to 131,072 tokens. Output shares that space and is capped at 32,768 tokens. New installations default to 4,096 output tokens. Existing preferences are preserved. Regular translation retains its original settings.
 - `GET /health` reports process memory headroom in MiB before loading and at query time. The difference includes other changes in memory use.
 - Use `GET /v1/models`, `POST /v1/responses` or `POST /v1/chat/completions` for text. Low and Medium spend up to half the available output budget on thinking, capped at 256 and 1,024 tokens respectively. Both skip thinking for requests capped at 32 tokens or fewer. For translation, set `reasoning.effort` (Responses) or `reasoning_effort` (Chat Completions) to `none`.
 
