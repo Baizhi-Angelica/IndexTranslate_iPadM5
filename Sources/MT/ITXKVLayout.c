@@ -45,6 +45,7 @@ static itx_kv_layout read_layout(const struct gguf_context *meta) {
                 gguf_get_arr_type(meta, recurrent) != GGUF_TYPE_BOOL ||
                 gguf_get_arr_n(meta, recurrent) != layers) return layout;
             const int8_t *flags = gguf_get_arr_data(meta, recurrent);
+            if (!flags) return layout;
             uint32_t full = 0;
             for (uint32_t i = 0; i < layers; ++i) full += !flags[i];
             layers = full;
@@ -62,6 +63,7 @@ static itx_kv_layout read_layout(const struct gguf_context *meta) {
 }
 
 itx_kv_layout itx_read_kv_layout(const char *path) {
+    if (path == NULL || path[0] == '\0') return (itx_kv_layout){0};
     struct gguf_init_params params = { .no_alloc = true, .ctx = NULL };
     struct gguf_context *meta = gguf_init_from_file(path, params);
     if (!meta) return (itx_kv_layout){0};

@@ -781,12 +781,13 @@ final class LANServerManager: ObservableObject {
                 connection.cancel()
                 return
             }
+            let clampedMaxOut = min(maxOut, config.outputLimit)
             self.runInferenceForResponses(messages: messages,
                                           requestedModel: requestedModel,
-                                          maxOutputTokens: min(maxOut, config.outputLimit),
+                                          maxOutputTokens: clampedMaxOut,
                                           temperature: temperature,
                                           topP: topP,
-                                          thinkMode: effectiveThink.forOutputLimit(maxOut),
+                                          thinkMode: effectiveThink.forOutputLimit(clampedMaxOut),
                                           stream: stream,
                                           on: connection)
         }
@@ -1092,12 +1093,13 @@ final class LANServerManager: ObservableObject {
                 connection.cancel()
                 return
             }
+            let clampedMaxOut = min(maxOut, config.outputLimit)
             self.runInferenceForChatCompletions(messages: messages,
                                                 requestedModel: requestedModel,
-                                                maxOutputTokens: min(maxOut, config.outputLimit),
+                                                maxOutputTokens: clampedMaxOut,
                                                 temperature: temperature,
                                                 topP: topP,
-                                                thinkMode: effectiveThink.forOutputLimit(maxOut),
+                                                thinkMode: effectiveThink.forOutputLimit(clampedMaxOut),
                                                 stream: stream,
                                                 on: connection)
         }
