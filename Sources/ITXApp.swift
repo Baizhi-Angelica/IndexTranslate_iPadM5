@@ -2,7 +2,7 @@
 //  ITXApp.swift
 //  ITXTranslate
 //
-//  App 入口。界面跟随系统浅色/深色外观自适应。
+//  App 入口。默认白底，可在信息面板选择跟随系统外观。
 //
 
 import SwiftUI
@@ -10,9 +10,12 @@ import SwiftUI
 @main
 struct ITXTranslateApp: App {
 
+    @AppStorage("followSystemAppearance") private var followSystemAppearance = false
+
     var body: some Scene {
         WindowGroup {
             ContentView()
+                .preferredColorScheme(followSystemAppearance ? nil : .light)
         }
     }
 }
